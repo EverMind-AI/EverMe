@@ -139,6 +139,7 @@ Each package has its own README with installation, configuration, and lifecycle:
 - [`cursor/README.md`](cursor/README.md) — Cursor lifecycle hooks + recall boundary
 - [`devin/README.md`](devin/README.md) — transcript-save hook
 - [`dsh/README.md`](dsh/README.md) — native Cordis recall/save hooks + MCP coexistence
+- [`antigravity/README.md`](antigravity/README.md) — Antigravity Plugin Marketplace plugin (remote MCP + skill, OAuth)
 - [`cli/README.md`](cli/README.md) — npm wrapper install + native `evercli` binary download
 
 ## License

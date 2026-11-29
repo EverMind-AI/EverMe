@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "everme",
+  "displayName": "EverMe",
+  "description": "One memory for all your AI tools. Antigravity can search your past decisions and fixes, read your profile, and save what you ask it to keep.",
+  "version": "0.1.0",
+  "logo": "assets/everme-logo.png",
+  "suggestedPrompts": [
+    "What did we decide last time about this project? Check EverMe.",
+    "Have we fixed this error before? Search my EverMe memory.",
+    "Save this decision to EverMe: v2 pricing ships on December 1."
+  ],
+  "author": {
+    "name": "Evermind AI, Inc.",
+    "email": "support@evermind.ai",
+    "url": "https://everme.evermind.ai"
+  },
+  "homepage": "https://everme.evermind.ai",
+  "repository": "https://github.com/EverMind-AI/EverMe",
+  "license": "Apache-2.0",
+  "keywords": [
+    "memory",
+    "recall",
+    "mcp",
+    "everme"
+  ]
+}
