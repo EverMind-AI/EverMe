@@ -7242,12 +7242,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs, exportName) {
+    function addFormats(ajv, list, fs3, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs[f]);
+        ajv.addFormat(f, fs3[f]);
     }
     module.exports = exports = formatsPlugin;
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -17041,6 +17041,7 @@ var Server = class extends Protocol {
 
 // ../agent-sdk/src/client.js
 import { randomUUID } from "node:crypto";
+import diagnosticsChannel from "node:diagnostics_channel";
 import { setTimeout as sleep } from "node:timers/promises";
 
 // ../agent-sdk/src/config.js
@@ -17117,6 +17118,7 @@ var API_PATH_PREFIX = "/api/v1";
 var CLOSED_GATEWAY = "http://127.0.0.1:0";
 var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "[::1]"]);
 var TIMEOUT_MS = 3e4;
+var UPLOAD_TIMEOUT_MS = 12e4;
 function resolveConfig(host = {}) {
   const apiBase = trimSlash(host.apiBase || process.env.EVERME_API_BASE || DEFAULT_API_BASE);
   const memoryHome = host.memoryHome || process.env.EVERME_MEMORY_HOME || "";
@@ -17282,10 +17284,61 @@ async function requestMeta(client, method, path3, body, opts) {
   }
   return { result: await client.request(method, path3, body, opts), requestId: "" };
 }
+var CONNECT_FAILURES = /* @__PURE__ */ new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EHOSTDOWN",
+  "ENETDOWN",
+  "EADDRNOTAVAIL",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT"
+]);
+function isConnectFailure(err) {
+  const cause = err?.cause;
+  if (CONNECT_FAILURES.has(cause?.code)) return true;
+  return Array.isArray(cause?.errors) && cause.errors.some((e) => CONNECT_FAILURES.has(e?.code));
+}
+var inFlight = /* @__PURE__ */ new Map();
+var channels = null;
+function watchConnects() {
+  if (channels) return;
+  channels = [];
+  const mark = (field) => (message) => {
+    const state = inFlight.get(headerRequestId(message?.request?.headers));
+    if (state) state[field] = true;
+  };
+  for (const [name, field] of [["undici:request:create", "created"], ["undici:client:sendHeaders", "sent"]]) {
+    try {
+      const channel = diagnosticsChannel.channel(name);
+      const fn = mark(field);
+      channel.subscribe(fn);
+      channels.push([channel, fn]);
+    } catch {
+    }
+  }
+}
+function headerRequestId(headers) {
+  if (Array.isArray(headers)) {
+    for (let i = 0; i + 1 < headers.length; i += 2) {
+      if (String(headers[i]).toLowerCase() === "requestid") return String(headers[i + 1]);
+    }
+    return "";
+  }
+  if (typeof headers === "string") return headers.match(/^requestid:\s*(\S+)/im)?.[1] ?? "";
+  return "";
+}
+function connectPhase(state) {
+  return Boolean(state?.created && !state.sent);
+}
+var UNREACHABLE_TTL_MS = 6e4;
 function createClient(cfg, log = noop) {
+  let unreachableAt = 0;
   const identity = cfg.clientKind && cfg.clientVersion ? `${cfg.clientKind}/${cfg.clientVersion}` : "";
-  const headers = (requestId) => ({
-    "Content-Type": "application/json",
+  const headers = (requestId, { json = true } = {}) => ({
+    // A multipart body leaves Content-Type to fetch so the boundary is set.
+    ...json ? { "Content-Type": "application/json" } : {},
     Accept: "application/json",
     Authorization: `Bearer ${cfg.agentToken}`,
     // Versioned when the caller declared who it is; the legacy literal
@@ -17304,17 +17357,27 @@ function createClient(cfg, log = noop) {
     requestId
   });
   async function requestWithMeta(method, path3, body, { timeoutMs = TIMEOUT_MS, query } = {}) {
+    return dispatch(method, path3, body == null ? void 0 : JSON.stringify(body), { timeoutMs, query, json: true });
+  }
+  async function requestForm(path3, formData, { timeoutMs = UPLOAD_TIMEOUT_MS } = {}) {
+    const { result } = await dispatch("POST", path3, formData, { timeoutMs, json: false });
+    return result;
+  }
+  async function dispatch(method, path3, rawBody, { timeoutMs, query, json }) {
     const requestId = randomUUID();
     const route = readDeviceRoute(cfg.memoryHome ? { EVERME_MEMORY_HOME: cfg.memoryHome } : process.env);
     const url = buildUrl(route ? route.baseUrl : cfg.baseUrl, path3, query);
     const init = {
       method,
-      headers: headers(requestId),
-      body: body == null ? void 0 : JSON.stringify(body)
+      headers: headers(requestId, { json }),
+      body: rawBody
     };
     try {
-      return await execWithRetry(url, init, boundedTimeoutMs(timeoutMs, cfg.deadlineAt), log, requestId);
+      const out = await execWithRetry(url, init, boundedTimeoutMs(timeoutMs, cfg.deadlineAt), log, requestId, { bounded: Boolean(cfg.deadlineAt) });
+      unreachableAt = 0;
+      return out;
     } catch (err) {
+      if (err instanceof EvermeError) unreachableAt = err.unreachable ? Date.now() : err.httpStatus ? 0 : unreachableAt;
       if (route && err instanceof EvermeError && err.type === "upstream" && !err.httpStatus) {
         const fix = cfg.brand === "everos" ? "run `evercli doctor`" : "open EverMe Desktop or run `evercli memory status`";
         err.message = boundedDiagnostic(
@@ -17381,7 +17444,17 @@ function createClient(cfg, log = noop) {
       clearTimeout(t);
     }
   }
-  return { request, requestWithMeta, rawPost };
+  const unreachable = () => unreachableAt > 0 && Date.now() - unreachableAt < UNREACHABLE_TTL_MS;
+  return {
+    request,
+    requestWithMeta,
+    requestForm,
+    rawPost,
+    unreachable,
+    deadlineAt: cfg.deadlineAt,
+    deadlineBudgetMs: cfg.deadlineBudgetMs,
+    deferOutOfTime: cfg.deferOutOfTime === true
+  };
 }
 function buildUrl(base, path3, query) {
   const qs = query ? new URLSearchParams() : null;
@@ -17395,9 +17468,9 @@ function buildUrl(base, path3, query) {
   const q = qs?.toString();
   return q ? `${base}${path3}?${q}` : `${base}${path3}`;
 }
-async function execWithRetry(url, init, timeoutMs, log, requestId) {
+async function execWithRetry(url, init, timeoutMs, log, requestId, options) {
   try {
-    return await execOnce(url, init, timeoutMs, requestId);
+    return await execOnce(url, init, timeoutMs, requestId, options);
   } catch (err) {
     if (err instanceof EvermeError) {
       throw err;
@@ -17408,24 +17481,99 @@ async function execWithRetry(url, init, timeoutMs, log, requestId) {
     }
     log.warn?.(`[everme] ${method} failed, retrying once (requestId=${boundedDiagnostic(requestId, 128)}): ${boundedDiagnostic(err, 240)}`);
     await sleep(150);
-    return execOnce(url, init, timeoutMs, requestId);
+    return execOnce(url, init, timeoutMs, requestId, options);
   }
 }
-async function execOnce(url, init, timeoutMs, requestId = "") {
+var BundledAgent = null;
+function bundledAgent() {
+  if (BundledAgent) return BundledAgent;
+  const current = () => globalThis[/* @__PURE__ */ Symbol.for("undici.globalDispatcher.2")] ?? globalThis[/* @__PURE__ */ Symbol.for("undici.globalDispatcher.1")];
+  try {
+    if (!current()) fetch("http://127.0.0.1:9/", { signal: AbortSignal.abort() }).catch(() => {
+    });
+    const Agent = current()?.constructor;
+    if (typeof Agent === "function" && Agent.name === "Agent") BundledAgent = Agent;
+  } catch {
+  }
+  return BundledAgent;
+}
+var hookDispatcher = null;
+var hookConnectTimeoutMs = 0;
+var dispatcherUsers = /* @__PURE__ */ new Map();
+var retiredDispatchers = /* @__PURE__ */ new Set();
+function boundedDispatcher(timeoutMs) {
+  const wanted = Math.max(1, timeoutMs);
+  if (hookDispatcher && wanted <= hookConnectTimeoutMs) return hookDispatcher;
+  const Agent = bundledAgent();
+  if (!Agent) return null;
+  try {
+    const next = new Agent({ connect: { timeout: wanted } });
+    const previous = hookDispatcher;
+    hookDispatcher = next;
+    hookConnectTimeoutMs = wanted;
+    if (previous) retireDispatcher(previous);
+    return next;
+  } catch {
+    return null;
+  }
+}
+function useDispatcher(dispatcher) {
+  dispatcherUsers.set(dispatcher, (dispatcherUsers.get(dispatcher) || 0) + 1);
+}
+function releaseDispatcher(dispatcher) {
+  const left = (dispatcherUsers.get(dispatcher) || 1) - 1;
+  if (left > 0) {
+    dispatcherUsers.set(dispatcher, left);
+    return;
+  }
+  dispatcherUsers.delete(dispatcher);
+  if (retiredDispatchers.has(dispatcher)) destroyDispatcher(dispatcher);
+}
+function retireDispatcher(dispatcher) {
+  if (hookDispatcher === dispatcher) {
+    hookDispatcher = null;
+    hookConnectTimeoutMs = 0;
+  }
+  retiredDispatchers.add(dispatcher);
+  if (!dispatcherUsers.get(dispatcher)) destroyDispatcher(dispatcher);
+}
+function destroyDispatcher(dispatcher) {
+  if (hookDispatcher === dispatcher) {
+    hookDispatcher = null;
+    hookConnectTimeoutMs = 0;
+  }
+  retiredDispatchers.delete(dispatcher);
+  dispatcherUsers.delete(dispatcher);
+  return dispatcher.destroy().catch(() => {
+  });
+}
+async function execOnce(url, init, timeoutMs, requestId = "", { bounded = false } = {}) {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(), timeoutMs);
   let res;
   let text = "";
+  const connect = { created: false, sent: false };
+  if (requestId) {
+    watchConnects();
+    inFlight.set(requestId, connect);
+  }
+  const dispatcher = bounded ? boundedDispatcher(timeoutMs) : null;
+  if (dispatcher) useDispatcher(dispatcher);
   try {
     try {
-      res = await fetch(url, { ...init, signal: ac.signal });
+      res = await fetch(url, { ...init, signal: ac.signal, ...dispatcher ? { dispatcher } : {} });
     } catch (err) {
       const aborted2 = ac.signal.aborted;
-      throw new EvermeError({
+      const failure2 = new EvermeError({
         message: aborted2 ? `timed out after ${timeoutMs}ms` : redactError(err?.message || String(err)),
         requestId,
         type: aborted2 ? "timeout" : "upstream"
       });
+      if (aborted2 ? connectPhase(connect) : isConnectFailure(err)) failure2.unreachable = true;
+      if (dispatcher && failure2.unreachable) retireDispatcher(dispatcher);
+      throw failure2;
+    } finally {
+      if (requestId) inFlight.delete(requestId);
     }
     try {
       text = await res.text();
@@ -17439,6 +17587,7 @@ async function execOnce(url, init, timeoutMs, requestId = "") {
     }
   } finally {
     clearTimeout(t);
+    if (dispatcher) releaseDispatcher(dispatcher);
   }
   let env;
   try {
@@ -17468,6 +17617,9 @@ async function execOnce(url, init, timeoutMs, requestId = "") {
 // ../agent-sdk/src/task-batches.js
 var SOFT_BYTES = 64 * 1024;
 var HARD_BYTES = 280 * 1024;
+
+// ../agent-sdk/src/attachments.js
+import fs from "node:fs";
 
 // ../agent-sdk/src/hooks/state.js
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile, chmod } from "node:fs/promises";
@@ -17510,6 +17662,134 @@ function sanitizeSessionId(sessionId) {
   return sanitized || "default";
 }
 
+// ../agent-sdk/src/attachments.js
+var MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+var FORMATS = Object.freeze({
+  png: ["image/png", "image", "png"],
+  jpg: ["image/jpeg", "image", "jpeg"],
+  jpeg: ["image/jpeg", "image", "jpeg"],
+  webp: ["image/webp", "image", "webp"],
+  bmp: ["image/bmp", "image", "bmp"],
+  tif: ["image/tiff", "image", "tiff"],
+  tiff: ["image/tiff", "image", "tiff"],
+  svg: ["image/svg+xml", "image", "text"],
+  pdf: ["application/pdf", "pdf", "pdf"],
+  docx: ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "doc", "zip"],
+  xlsx: ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "doc", "zip"],
+  pptx: ["application/vnd.openxmlformats-officedocument.presentationml.presentation", "doc", "zip"],
+  odt: ["application/vnd.oasis.opendocument.text", "doc", "zip"],
+  ods: ["application/vnd.oasis.opendocument.spreadsheet", "doc", "zip"],
+  odp: ["application/vnd.oasis.opendocument.presentation", "doc", "zip"],
+  pages: ["application/vnd.apple.pages", "doc", "zip"],
+  key: ["application/vnd.apple.keynote", "doc", "zip"],
+  numbers: ["application/vnd.apple.numbers", "doc", "zip"],
+  doc: ["application/msword", "doc", "ole"],
+  xls: ["application/vnd.ms-excel", "doc", "ole"],
+  ppt: ["application/vnd.ms-powerpoint", "doc", "ole"],
+  rtf: ["application/rtf", "doc", "rtf"],
+  html: ["text/html", "html", "text"],
+  htm: ["text/html", "html", "text"],
+  eml: ["message/rfc822", "email", "text"],
+  txt: ["text/plain", "doc", "text"],
+  md: ["text/markdown", "doc", "text"],
+  csv: ["text/csv", "doc", "text"],
+  mp3: ["audio/mpeg", "audio", "mp3"],
+  wav: ["audio/wav", "audio", "wav"],
+  m4a: ["audio/mp4", "audio", "m4a"],
+  aac: ["audio/aac", "audio", "adts"],
+  aiff: ["audio/aiff", "audio", "aiff"],
+  amr: ["audio/amr", "audio", "amr"],
+  ogg: ["audio/ogg", "audio", "ogg"],
+  flac: ["audio/flac", "audio", "flac"]
+});
+var SINGLE_FORMAT_FAMILIES = Object.freeze({
+  png: "png",
+  jpeg: "jpg",
+  webp: "webp",
+  bmp: "bmp",
+  tiff: "tiff",
+  pdf: "pdf",
+  rtf: "rtf",
+  mp3: "mp3",
+  wav: "wav",
+  m4a: "m4a",
+  adts: "aac",
+  aiff: "aiff",
+  amr: "amr",
+  ogg: "ogg",
+  flac: "flac"
+});
+var CANONICAL_EXT = Object.freeze(Object.entries(FORMATS).reduce((out, [ext, [mediaType]]) => {
+  if (!out[mediaType]) out[mediaType] = ext;
+  return out;
+}, { "image/tiff": "tiff" }));
+var MEDIA_TYPE_ALIASES = Object.freeze({
+  "image/jpg": "image/jpeg",
+  "image/pjpeg": "image/jpeg",
+  "image/x-ms-bmp": "image/bmp",
+  "image/x-bmp": "image/bmp",
+  "text/rtf": "application/rtf",
+  "audio/mp3": "audio/mpeg",
+  "audio/x-wav": "audio/wav",
+  "audio/wave": "audio/wav",
+  "audio/vnd.wave": "audio/wav",
+  "audio/x-m4a": "audio/mp4",
+  "audio/m4a": "audio/mp4",
+  "audio/x-aac": "audio/aac",
+  "audio/x-aiff": "audio/aiff",
+  "audio/x-flac": "audio/flac",
+  "audio/opus": "audio/ogg",
+  "text/x-markdown": "text/markdown",
+  "text/x-csv": "text/csv",
+  "application/csv": "text/csv"
+});
+var SUFFIX_ALIASES = Object.freeze({ opus: "ogg", oga: "ogg" });
+var REFUSED_SUFFIXES = /* @__PURE__ */ new Set([
+  "gif",
+  "heic",
+  "heif",
+  "msg",
+  "markdown",
+  "mp4",
+  "m4v",
+  "mov",
+  "avi",
+  "mkv",
+  "webm",
+  "wmv",
+  "flv",
+  "3gp",
+  "mpg",
+  "mpeg"
+]);
+function normalizeMediaType(value) {
+  const t = String(value || "").split(";")[0].trim().toLowerCase();
+  return MEDIA_TYPE_ALIASES[t] || t;
+}
+function baseName(name) {
+  const s = String(name || "");
+  const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  return (i >= 0 ? s.slice(i + 1) : s).trim().replace(/\.+$/, "");
+}
+function suffixOf(base) {
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot === base.length - 1) return "";
+  return base.slice(dot + 1).toLowerCase();
+}
+var formatOf = (ext) => ({ ext, mediaType: FORMATS[ext][0], itemType: FORMATS[ext][1] });
+function attachmentFormatFor({ mediaType, name } = {}) {
+  const suffix = suffixOf(baseName(name));
+  if (REFUSED_SUFFIXES.has(suffix)) return null;
+  if (Object.hasOwn(FORMATS, suffix)) return formatOf(suffix);
+  if (Object.hasOwn(SUFFIX_ALIASES, suffix)) return formatOf(SUFFIX_ALIASES[suffix]);
+  const ext = CANONICAL_EXT[normalizeMediaType(mediaType)];
+  return ext ? formatOf(ext) : null;
+}
+var UTF8 = new TextDecoder("utf-8", { fatal: true });
+var OPEN_CHECKED = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+var UPSTREAM_RETRY_DELAYS_MS = Object.freeze([1e3, 3e3]);
+var UPSTREAM_RETRY_WINDOW_MS = 30 * 60 * 1e3;
+
 // ../agent-sdk/src/timestamps.js
 var LEDGER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
 var LEDGER_MAX_ENTRIES = 4096;
@@ -17543,6 +17823,12 @@ var AGENT_MEMORY_ROLES = Object.freeze({
 var AGENT_MEMORY_TOOL_CALL_TYPES = Object.freeze({
   FUNCTION: "function"
 });
+
+// ../agent-sdk/src/host-wrappers.js
+var PASTED_CONTENT = /<pasted_content id="[^"\n]*">\n?([\s\S]*?)\n?<\/pasted_content(?: id="[^"\n]*")?>/g;
+function withoutPastedContent(text) {
+  return String(text ?? "").replace(PASTED_CONTENT, (_whole, body) => body);
+}
 
 // ../agent-sdk/src/hooks/skill-cache.js
 import { mkdir as mkdir2, readFile as readFile2 } from "node:fs/promises";
@@ -17624,6 +17910,8 @@ async function cacheSkillContent(skills, options) {
 // ../agent-sdk/src/prompt.js
 var ONE_LINE_MAX_CHARS = 280;
 var EPISODE_MAX_CHARS = 1500;
+var SEARCH_EPISODE_MAX_CHARS = 4e3;
+var SEARCH_RESULT_MAX_CHARS = 16e3;
 var PROFILE_MAX_CHARS = 500;
 var PROFILE_MAX_ITEMS = 60;
 var SKILL_MIN_SCORE = 0.1;
@@ -17643,7 +17931,13 @@ var MEMORY_TYPE_LABELS = Object.freeze({
   [MEMORY_TYPES.AGENT_MEMORY]: "agent",
   [MEMORY_TYPES.RAW_MESSAGE]: "recent"
 });
-function buildMemoryPrompt(memoriesOrBundle, { wrapInCodeBlock = false, sections: requestedSections, skillFetch = false } = {}) {
+function buildMemoryPrompt(memoriesOrBundle, {
+  wrapInCodeBlock = false,
+  sections: requestedSections,
+  skillFetch = false,
+  episodeMaxChars = EPISODE_MAX_CHARS,
+  maxChars = 0
+} = {}) {
   const bundle = Array.isArray(memoriesOrBundle) ? { memories: memoriesOrBundle } : memoriesOrBundle || {};
   const enabled = {
     episodes: true,
@@ -17653,7 +17947,7 @@ function buildMemoryPrompt(memoriesOrBundle, { wrapInCodeBlock = false, sections
     ...requestedSections
   };
   const sections = [];
-  const episodes = (bundle.memories || []).map(formatRow).filter(Boolean);
+  const episodes = (bundle.memories || []).map((m) => formatRow(m, episodeMaxChars)).filter(Boolean);
   if (enabled.episodes && episodes.length) sections.push(["### Episodic memory", ...episodes].join("\n"));
   const profiles = (bundle.profiles || []).map(formatProfile).filter(Boolean);
   if (enabled.profiles && profiles.length) sections.push(["### User profile", ...profiles].join("\n"));
@@ -17666,15 +17960,27 @@ function buildMemoryPrompt(memoriesOrBundle, { wrapInCodeBlock = false, sections
   if (enabled.rawMessages && raw.length) sections.push(["### Recent unextracted transcript — provisional, not a stable memory", ...raw].join("\n"));
   if (!sections.length) return "";
   const trailer = enabled.skills && skills.length ? [SKILLS_FOOTER] : [];
-  const body = ["## Relevant memory", ...sections, ...trailer].join("\n\n");
+  const full = ["## Relevant memory", ...sections, ...trailer].join("\n\n");
+  const body = maxChars > 0 ? capSearchResult(full, maxChars) : full;
   return wrapInCodeBlock ? "```memory\n" + body + "\n```" : body;
 }
-function formatRow(m) {
+var CUT_MARK = " …[truncated]";
+var CUT_RESERVE = 120;
+function capSearchResult(body, max) {
+  if (body.length <= max) return body;
+  const head = body.slice(0, Math.max(0, max - CUT_RESERVE));
+  const hidden = body.slice(head.length).split("\n").slice(1).filter((line) => line.startsWith("- ")).length;
+  const note = hidden ? `
+
+_(${hidden} more entries not shown: the result is capped at ${max} characters)_` : "";
+  return `${head.trimEnd()}${CUT_MARK}${note}`;
+}
+function formatRow(m, max = EPISODE_MAX_CHARS) {
   if (!m) return "";
   const label = MEMORY_TYPE_LABELS[m.type] || m.type || "memory";
   const text = m.episode || m.summary || m.content || m.text || "";
   if (!text) return "";
-  return `- [${label}] ${oneLine(text, EPISODE_MAX_CHARS)}`;
+  return `- [${label}] ${oneLine(text, max)}`;
 }
 function formatProfile(p) {
   if (!p) return "";
@@ -17898,6 +18204,8 @@ function estimateCount(res) {
 }
 
 // ../agent-sdk/src/hooks/query.js
+import fs2 from "node:fs";
+import os2 from "node:os";
 var FOLD_MARKER = "[...]";
 var MAX_PASTE_RUN_CHARS = 400;
 var STRIP_RULES = [
@@ -17925,6 +18233,35 @@ var STRIP_RULES = [
   // Attachment / tool-output envelopes some hosts inline.
   ["attachment", /<(?:attachment|tool_result|function_results)>[\s\S]*?<\/(?:attachment|tool_result|function_results)>/gi]
 ];
+var QUOTED_PATH_RE = /"((?:\/|[A-Za-z]:[\\/])[^"\n]*[\\/]([^"\n\\/]+))"/g;
+var POSIX_PATH_RE = /(?<=^|[\s"'(\[<=@:])\/(?:[^\s/"'<>[\]()]+\/)+([^\s/"'<>[\]()]+)/g;
+var WINDOWS_PATH_RE = /(?<=^|[\s"'(\[<=@:])[A-Za-z]:\\(?:[^\s\\"'<>]+\\)+([^\s\\"'<>]+)/g;
+var PATH_TAIL_RE = /[.,;:!?)\]。，；：！？）]+$/;
+var PLACEHOLDER_RE = /\[Image #\d+\]/g;
+var FILE_BLOCK_RE = /<file name="([^"\n]+)">[\s\S]*?<\/file>/g;
+var LOCAL_ROOT_RE = /^(?:\/(?:Users|home)\/[^/]+\/|\/root\/|\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)\/|[A-Za-z]:\\Users\\[^\\]+\\)/;
+function under(root, p) {
+  return Boolean(root) && root.length > 1 && (p.startsWith(`${root}/`) || p.startsWith(`${root}\\`));
+}
+var MOUNT_ROOT_RE = /^\/(?:Volumes|mnt|media|net|Network|run\/media)\//;
+function localFile(p) {
+  if (LOCAL_ROOT_RE.test(p) || under(os2.homedir(), p) || under(os2.tmpdir(), p)) return true;
+  if (!attachmentFormatFor({ name: p }) || MOUNT_ROOT_RE.test(p)) return false;
+  try {
+    return fs2.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+function withoutLocalPaths(text) {
+  const keepName = (whole, name) => {
+    const tail = PATH_TAIL_RE.exec(name)?.[0] || "";
+    const file = whole.slice(0, whole.length - tail.length);
+    if (!localFile(file)) return whole;
+    return `${name.slice(0, name.length - tail.length)}${tail}`;
+  };
+  return text.replace(QUOTED_PATH_RE, (whole, p, name) => localFile(p) ? `"${name}"` : whole).replace(POSIX_PATH_RE, keepName).replace(WINDOWS_PATH_RE, keepName);
+}
 var LEADING_COMMAND_RE = /^\s*\/[^\s]+(?:\s+|$)/u;
 var FENCED_CODE_RE = /```[\s\S]*?(?:```|$)/g;
 var LONG_RUN_RE = /\S{400,}/gu;
@@ -17940,6 +18277,10 @@ function extractUserIntent(text) {
   for (const [name, pattern] of STRIP_RULES) {
     drop(name, working.replace(pattern, " "));
   }
+  drop("paste_wrapper", withoutPastedContent(working));
+  drop("placeholder", working.replace(PLACEHOLDER_RE, " "));
+  drop("file", working.replace(FILE_BLOCK_RE, (_whole, name) => ` ${name.split(/[\\/]/).pop()} `));
+  drop("path", withoutLocalPaths(working));
   drop("code", working.replace(FENCED_CODE_RE, ` ${FOLD_MARKER} `));
   drop("command", working.replace(LEADING_COMMAND_RE, ""));
   drop("paste", working.replace(LONG_RUN_RE, (run) => `${run.slice(0, MAX_PASTE_RUN_CHARS)} ${FOLD_MARKER}`));
@@ -17962,7 +18303,7 @@ function formatQueryStats(stats) {
 }
 
 // ../memory-mcp/src/mcp.js
-var PKG_VERSION = true ? "0.7.14" : createRequire(import.meta.url)("../package.json").version;
+var PKG_VERSION = true ? "0.7.15" : createRequire(import.meta.url)("../package.json").version;
 var EVERME_MCP_INSTRUCTIONS = [
   "EverMe is the user's long-term memory across sessions.",
   "",
@@ -18318,7 +18659,12 @@ function brandName() {
   return brandStrings("EverMe", brandOf(process.env));
 }
 function renderSearchResultsAsMarkdown(query, res) {
-  const body = buildMemoryPrompt(res, { wrapInCodeBlock: false, skillFetch: true });
+  const body = buildMemoryPrompt(res, {
+    wrapInCodeBlock: false,
+    skillFetch: true,
+    episodeMaxChars: SEARCH_EPISODE_MAX_CHARS,
+    maxChars: SEARCH_RESULT_MAX_CHARS
+  });
   const header = `## ${brandName()} search results for "${query}"`;
   if (!body) return `${header}
 

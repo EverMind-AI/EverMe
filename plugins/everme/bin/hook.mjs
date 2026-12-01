@@ -2,6 +2,7 @@
 
 // ../agent-sdk/src/client.js
 import { randomUUID } from "node:crypto";
+import diagnosticsChannel from "node:diagnostics_channel";
 import { setTimeout as sleep } from "node:timers/promises";
 
 // ../agent-sdk/src/config.js
@@ -84,6 +85,7 @@ var API_PATH_PREFIX = "/api/v1";
 var CLOSED_GATEWAY = "http://127.0.0.1:0";
 var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "[::1]"]);
 var TIMEOUT_MS = 3e4;
+var UPLOAD_TIMEOUT_MS = 12e4;
 function resolveConfig(host = {}) {
   const apiBase = trimSlash(host.apiBase || process.env.EVERME_API_BASE || DEFAULT_API_BASE);
   const memoryHome = host.memoryHome || process.env.EVERME_MEMORY_HOME || "";
@@ -259,16 +261,67 @@ function describeError(err) {
   if (err instanceof EvermeError) return err.describe();
   return boundedDiagnostic(err?.message || String(err), 240);
 }
-async function requestMeta(client, method, path7, body, opts) {
+async function requestMeta(client, method, path9, body, opts) {
   if (typeof client?.requestWithMeta === "function") {
-    return client.requestWithMeta(method, path7, body, opts);
+    return client.requestWithMeta(method, path9, body, opts);
   }
-  return { result: await client.request(method, path7, body, opts), requestId: "" };
+  return { result: await client.request(method, path9, body, opts), requestId: "" };
 }
+var CONNECT_FAILURES = /* @__PURE__ */ new Set([
+  "ECONNREFUSED",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EHOSTDOWN",
+  "ENETDOWN",
+  "EADDRNOTAVAIL",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT"
+]);
+function isConnectFailure(err) {
+  const cause = err?.cause;
+  if (CONNECT_FAILURES.has(cause?.code)) return true;
+  return Array.isArray(cause?.errors) && cause.errors.some((e) => CONNECT_FAILURES.has(e?.code));
+}
+var inFlight = /* @__PURE__ */ new Map();
+var channels = null;
+function watchConnects() {
+  if (channels) return;
+  channels = [];
+  const mark = (field) => (message) => {
+    const state = inFlight.get(headerRequestId(message?.request?.headers));
+    if (state) state[field] = true;
+  };
+  for (const [name, field] of [["undici:request:create", "created"], ["undici:client:sendHeaders", "sent"]]) {
+    try {
+      const channel = diagnosticsChannel.channel(name);
+      const fn = mark(field);
+      channel.subscribe(fn);
+      channels.push([channel, fn]);
+    } catch {
+    }
+  }
+}
+function headerRequestId(headers) {
+  if (Array.isArray(headers)) {
+    for (let i = 0; i + 1 < headers.length; i += 2) {
+      if (String(headers[i]).toLowerCase() === "requestid") return String(headers[i + 1]);
+    }
+    return "";
+  }
+  if (typeof headers === "string") return headers.match(/^requestid:\s*(\S+)/im)?.[1] ?? "";
+  return "";
+}
+function connectPhase(state) {
+  return Boolean(state?.created && !state.sent);
+}
+var UNREACHABLE_TTL_MS = 6e4;
 function createClient(cfg, log = noop) {
+  let unreachableAt = 0;
   const identity = cfg.clientKind && cfg.clientVersion ? `${cfg.clientKind}/${cfg.clientVersion}` : "";
-  const headers = (requestId) => ({
-    "Content-Type": "application/json",
+  const headers = (requestId, { json = true } = {}) => ({
+    // A multipart body leaves Content-Type to fetch so the boundary is set.
+    ...json ? { "Content-Type": "application/json" } : {},
     Accept: "application/json",
     Authorization: `Bearer ${cfg.agentToken}`,
     // Versioned when the caller declared who it is; the legacy literal
@@ -286,18 +339,28 @@ function createClient(cfg, log = noop) {
     // even when the request times out before any response arrives.
     requestId
   });
-  async function requestWithMeta(method, path7, body, { timeoutMs = TIMEOUT_MS, query } = {}) {
+  async function requestWithMeta(method, path9, body, { timeoutMs = TIMEOUT_MS, query } = {}) {
+    return dispatch(method, path9, body == null ? void 0 : JSON.stringify(body), { timeoutMs, query, json: true });
+  }
+  async function requestForm(path9, formData, { timeoutMs = UPLOAD_TIMEOUT_MS } = {}) {
+    const { result } = await dispatch("POST", path9, formData, { timeoutMs, json: false });
+    return result;
+  }
+  async function dispatch(method, path9, rawBody, { timeoutMs, query, json }) {
     const requestId = randomUUID();
     const route = readDeviceRoute(cfg.memoryHome ? { EVERME_MEMORY_HOME: cfg.memoryHome } : process.env);
-    const url = buildUrl(route ? route.baseUrl : cfg.baseUrl, path7, query);
+    const url = buildUrl(route ? route.baseUrl : cfg.baseUrl, path9, query);
     const init = {
       method,
-      headers: headers(requestId),
-      body: body == null ? void 0 : JSON.stringify(body)
+      headers: headers(requestId, { json }),
+      body: rawBody
     };
     try {
-      return await execWithRetry(url, init, boundedTimeoutMs(timeoutMs, cfg.deadlineAt), log, requestId);
+      const out = await execWithRetry(url, init, boundedTimeoutMs(timeoutMs, cfg.deadlineAt), log, requestId, { bounded: Boolean(cfg.deadlineAt) });
+      unreachableAt = 0;
+      return out;
     } catch (err) {
+      if (err instanceof EvermeError) unreachableAt = err.unreachable ? Date.now() : err.httpStatus ? 0 : unreachableAt;
       if (route && err instanceof EvermeError && err.type === "upstream" && !err.httpStatus) {
         const fix = cfg.brand === "everos" ? "run `evercli doctor`" : "open EverMe Desktop or run `evercli memory status`";
         err.message = boundedDiagnostic(
@@ -308,8 +371,8 @@ function createClient(cfg, log = noop) {
       throw err;
     }
   }
-  async function request(method, path7, body, opts) {
-    const { result } = await requestWithMeta(method, path7, body, opts);
+  async function request(method, path9, body, opts) {
+    const { result } = await requestWithMeta(method, path9, body, opts);
     return result;
   }
   async function rawPost(uploadUrl, body, contentType, { timeoutMs = TIMEOUT_MS } = {}) {
@@ -364,9 +427,19 @@ function createClient(cfg, log = noop) {
       clearTimeout(t);
     }
   }
-  return { request, requestWithMeta, rawPost };
+  const unreachable = () => unreachableAt > 0 && Date.now() - unreachableAt < UNREACHABLE_TTL_MS;
+  return {
+    request,
+    requestWithMeta,
+    requestForm,
+    rawPost,
+    unreachable,
+    deadlineAt: cfg.deadlineAt,
+    deadlineBudgetMs: cfg.deadlineBudgetMs,
+    deferOutOfTime: cfg.deferOutOfTime === true
+  };
 }
-function buildUrl(base, path7, query) {
+function buildUrl(base, path9, query) {
   const qs = query ? new URLSearchParams() : null;
   if (qs) {
     for (const [k, v] of Object.entries(query)) {
@@ -376,11 +449,11 @@ function buildUrl(base, path7, query) {
     }
   }
   const q = qs?.toString();
-  return q ? `${base}${path7}?${q}` : `${base}${path7}`;
+  return q ? `${base}${path9}?${q}` : `${base}${path9}`;
 }
-async function execWithRetry(url, init, timeoutMs, log, requestId) {
+async function execWithRetry(url, init, timeoutMs, log, requestId, options) {
   try {
-    return await execOnce(url, init, timeoutMs, requestId);
+    return await execOnce(url, init, timeoutMs, requestId, options);
   } catch (err) {
     if (err instanceof EvermeError) {
       throw err;
@@ -391,24 +464,103 @@ async function execWithRetry(url, init, timeoutMs, log, requestId) {
     }
     log.warn?.(`[everme] ${method} failed, retrying once (requestId=${boundedDiagnostic(requestId, 128)}): ${boundedDiagnostic(err, 240)}`);
     await sleep(150);
-    return execOnce(url, init, timeoutMs, requestId);
+    return execOnce(url, init, timeoutMs, requestId, options);
   }
 }
-async function execOnce(url, init, timeoutMs, requestId = "") {
+var BundledAgent = null;
+function bundledAgent() {
+  if (BundledAgent) return BundledAgent;
+  const current = () => globalThis[/* @__PURE__ */ Symbol.for("undici.globalDispatcher.2")] ?? globalThis[/* @__PURE__ */ Symbol.for("undici.globalDispatcher.1")];
+  try {
+    if (!current()) fetch("http://127.0.0.1:9/", { signal: AbortSignal.abort() }).catch(() => {
+    });
+    const Agent = current()?.constructor;
+    if (typeof Agent === "function" && Agent.name === "Agent") BundledAgent = Agent;
+  } catch {
+  }
+  return BundledAgent;
+}
+var hookDispatcher = null;
+var hookConnectTimeoutMs = 0;
+var dispatcherUsers = /* @__PURE__ */ new Map();
+var retiredDispatchers = /* @__PURE__ */ new Set();
+function boundedDispatcher(timeoutMs) {
+  const wanted = Math.max(1, timeoutMs);
+  if (hookDispatcher && wanted <= hookConnectTimeoutMs) return hookDispatcher;
+  const Agent = bundledAgent();
+  if (!Agent) return null;
+  try {
+    const next = new Agent({ connect: { timeout: wanted } });
+    const previous = hookDispatcher;
+    hookDispatcher = next;
+    hookConnectTimeoutMs = wanted;
+    if (previous) retireDispatcher(previous);
+    return next;
+  } catch {
+    return null;
+  }
+}
+function useDispatcher(dispatcher) {
+  dispatcherUsers.set(dispatcher, (dispatcherUsers.get(dispatcher) || 0) + 1);
+}
+function releaseDispatcher(dispatcher) {
+  const left = (dispatcherUsers.get(dispatcher) || 1) - 1;
+  if (left > 0) {
+    dispatcherUsers.set(dispatcher, left);
+    return;
+  }
+  dispatcherUsers.delete(dispatcher);
+  if (retiredDispatchers.has(dispatcher)) destroyDispatcher(dispatcher);
+}
+function retireDispatcher(dispatcher) {
+  if (hookDispatcher === dispatcher) {
+    hookDispatcher = null;
+    hookConnectTimeoutMs = 0;
+  }
+  retiredDispatchers.add(dispatcher);
+  if (!dispatcherUsers.get(dispatcher)) destroyDispatcher(dispatcher);
+}
+function destroyDispatcher(dispatcher) {
+  if (hookDispatcher === dispatcher) {
+    hookDispatcher = null;
+    hookConnectTimeoutMs = 0;
+  }
+  retiredDispatchers.delete(dispatcher);
+  dispatcherUsers.delete(dispatcher);
+  return dispatcher.destroy().catch(() => {
+  });
+}
+async function closeHookDispatcher() {
+  const all = [...retiredDispatchers, ...hookDispatcher ? [hookDispatcher] : []];
+  await Promise.all(all.map(destroyDispatcher));
+}
+async function execOnce(url, init, timeoutMs, requestId = "", { bounded = false } = {}) {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(), timeoutMs);
   let res;
   let text = "";
+  const connect = { created: false, sent: false };
+  if (requestId) {
+    watchConnects();
+    inFlight.set(requestId, connect);
+  }
+  const dispatcher = bounded ? boundedDispatcher(timeoutMs) : null;
+  if (dispatcher) useDispatcher(dispatcher);
   try {
     try {
-      res = await fetch(url, { ...init, signal: ac.signal });
+      res = await fetch(url, { ...init, signal: ac.signal, ...dispatcher ? { dispatcher } : {} });
     } catch (err) {
       const aborted = ac.signal.aborted;
-      throw new EvermeError({
+      const failure = new EvermeError({
         message: aborted ? `timed out after ${timeoutMs}ms` : redactError(err?.message || String(err)),
         requestId,
         type: aborted ? "timeout" : "upstream"
       });
+      if (aborted ? connectPhase(connect) : isConnectFailure(err)) failure.unreachable = true;
+      if (dispatcher && failure.unreachable) retireDispatcher(dispatcher);
+      throw failure;
+    } finally {
+      if (requestId) inFlight.delete(requestId);
     }
     try {
       text = await res.text();
@@ -422,6 +574,7 @@ async function execOnce(url, init, timeoutMs, requestId = "") {
     }
   } finally {
     clearTimeout(t);
+    if (dispatcher) releaseDispatcher(dispatcher);
   }
   let env;
   try {
@@ -446,6 +599,128 @@ async function execOnce(url, init, timeoutMs, requestId = "") {
     requestId: env?.requestId || requestId,
     type: errType
   });
+}
+
+// ../agent-sdk/src/hooks/exit.js
+var EXIT_FLUSH_WAIT_MS = 2e3;
+function exitHookProcess(code, { proc = process, waitMs = EXIT_FLUSH_WAIT_MS } = {}) {
+  closeHookDispatcher().catch(() => {
+  });
+  let done = false;
+  const exit = () => {
+    if (done) return;
+    done = true;
+    proc.exit(code ?? proc.exitCode ?? 0);
+  };
+  const streams = [proc.stdout, proc.stderr].filter((stream) => stream && typeof stream.write === "function");
+  let pending = streams.length;
+  if (!pending) {
+    exit();
+    return;
+  }
+  const settle = () => {
+    pending -= 1;
+    if (pending <= 0) exit();
+  };
+  const timer = setTimeout(exit, waitMs);
+  timer.unref?.();
+  for (const stream of streams) {
+    try {
+      stream.write("", () => settle());
+    } catch {
+      settle();
+    }
+  }
+}
+
+// ../agent-sdk/src/attachment-drops.js
+import { createHash } from "node:crypto";
+var MAX_KEYS = 64;
+var MAX_FILES_PER_KEY = 64;
+var MAX_NAME_CHARS = 120;
+var sink = {
+  host: "",
+  log: null,
+  counts: /* @__PURE__ */ new Map(),
+  // key -> Set of drop fingerprints (dropFingerprint) seen with it.
+  files: /* @__PURE__ */ new Map(),
+  // How many drops of one reason, block type and name this run has seen: a
+  // drop counted without a position is told apart by this ordinal.
+  seen: /* @__PURE__ */ new Map()
+};
+function configureAttachmentDrops({ host, log } = {}) {
+  if (typeof host === "string" && host) sink.host = token(host, 40) || sink.host;
+  if (log && (typeof log.warn === "function" || typeof log.info === "function")) sink.log = log;
+}
+function token(value, max = 64) {
+  return String(value ?? "").replace(/[^A-Za-z0-9_.:/-]/g, "_").slice(0, max);
+}
+function baseName(name) {
+  const s = String(name ?? "").replace(/[\r\n\t]+/g, " ");
+  const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  const base = (i >= 0 ? s.slice(i + 1) : s).trim();
+  return JSON.stringify(base.length > MAX_NAME_CHARS ? `${base.slice(0, MAX_NAME_CHARS)}…` : base);
+}
+function write(line, writer) {
+  try {
+    if (typeof writer === "function") {
+      writer(line);
+      return;
+    }
+    if (sink.log) (typeof sink.log.warn === "function" ? sink.log.warn : sink.log.info).call(sink.log, line);
+  } catch {
+  }
+}
+function dropFingerprint(reason, code, name, position) {
+  const base = JSON.parse(baseName(name));
+  let at2 = position === void 0 || position === null || position === "" ? "" : `@${position}`;
+  if (!at2) {
+    const key = `${reason}\0${code}\0${base}`;
+    const n = (sink.seen.get(key) || 0) + 1;
+    sink.seen.set(key, n);
+    at2 = `#${n}`;
+  }
+  return createHash("sha256").update(`${reason}\0${code}\0${base}\0${at2}`).digest("hex").slice(0, 16);
+}
+function countAttachmentDrop(reason, code = "", name = "", position = void 0) {
+  const cause = token(reason, 32) || "other";
+  const block = token(code, 40);
+  const key = `${cause}\0${block}`;
+  if (!sink.counts.has(key) && sink.counts.size >= MAX_KEYS) return;
+  sink.counts.set(key, (sink.counts.get(key) || 0) + 1);
+  const files = sink.files.get(key) || /* @__PURE__ */ new Set();
+  const fingerprint = dropFingerprint(cause, block, name, position);
+  if (files.size < MAX_FILES_PER_KEY) files.add(fingerprint);
+  sink.files.set(key, files);
+}
+function reportAttachmentDrop(reason, { name = "", stage = "parse", host = "", write: writer } = {}) {
+  const cause = token(reason, 32) || "other";
+  const label = token(host, 40) || sink.host || "agent";
+  write(`[everme] ${label} ${token(stage, 16) || "parse"} reason=attachment_dropped cause=${cause} name=${baseName(name)}`, writer);
+  countAttachmentDrop(cause, "", name);
+}
+function noteUnrecognizedBlock(type, { host = "", write: writer } = {}) {
+  const block = token(typeof type === "string" && type ? type : "untyped", 40);
+  write(`[everme] ${token(host, 40) || sink.host || "agent"} parse reason=attachment_unrecognized block=${block}`, writer);
+  countAttachmentDrop("unrecognized_block", block);
+}
+function noteUnrecognizedBlocks(content, known, options) {
+  if (!Array.isArray(content) || !known) return;
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const type = typeof block.type === "string" ? block.type : "";
+    if (!known.has(type)) noteUnrecognizedBlock(type, options);
+  }
+}
+function takeAttachmentDropCounts() {
+  const out = [...sink.counts.entries()].map(([key, count]) => {
+    const [reason, code] = key.split("\0");
+    return { reason, code, count, fingerprints: [...sink.files.get(key) || []] };
+  }).sort((a, b) => b.count - a.count);
+  sink.counts.clear();
+  sink.files.clear();
+  sink.seen.clear();
+  return out;
 }
 
 // ../agent-sdk/src/messages.js
@@ -708,77 +983,10 @@ function completedTurns(slices, i, baseTurn) {
   return n < 0 ? 0 : n;
 }
 
-// ../agent-sdk/src/everme-injection.js
-var EVERME_MEMORY_TOOLS = /* @__PURE__ */ new Set(["mem_context", "mem_search", "mem_skill", "mem_save_turn", "mem_save_fact"]);
-var MCP_RESOURCE_TOOLS = /* @__PURE__ */ new Set(["read_mcp_resource", "list_mcp_resources"]);
-function isEvermeMcpServer(value) {
-  const text = String(value || "").trim().toLowerCase();
-  if (!text) return false;
-  return text.split(/[_\-./:]+/).some((token) => token === "everme" || token === "everos");
-}
-function splitMcpToolName(value) {
-  const name = String(value || "").trim().toLowerCase();
-  const sep = name.lastIndexOf("__");
-  return sep >= 0 ? [name.slice(0, sep), name.slice(sep + 2)] : ["", name];
-}
-function decodeArguments(value) {
-  if (value && typeof value === "object") return value;
-  if (typeof value !== "string" || !value.trim()) return {};
-  try {
-    const parsed = JSON.parse(value);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-function isEvermeMemoryTool(call) {
-  if (!call) return false;
-  const namespace = String(call.namespace || "").trim();
-  if (namespace) return isEvermeMcpServer(namespace);
-  const [server, base] = splitMcpToolName(call.name);
-  if (server) return isEvermeMcpServer(server);
-  if (!base) return false;
-  if (EVERME_MEMORY_TOOLS.has(base)) return true;
-  if (!MCP_RESOURCE_TOOLS.has(base)) return false;
-  const args = decodeArguments(call.arguments ?? call.input);
-  return isEvermeMcpServer(args.server) || String(args.uri || "").trim().startsWith("mem://");
-}
-function dropEvermeMemoryToolPairs(messages) {
-  if (!Array.isArray(messages) || !messages.length) return messages;
-  const dropped = /* @__PURE__ */ new Set();
-  for (const message of messages) {
-    for (const call of Array.isArray(message?.toolCalls) ? message.toolCalls : []) {
-      if (isEvermeMemoryTool(call)) dropped.add(call.id);
-    }
-    if ((message?.toolCallId || message?.tool_call_id) && isEvermeMemoryTool({ name: message?.toolName, namespace: message?.namespace })) {
-      dropped.add(message.toolCallId || message.tool_call_id);
-    }
-  }
-  if (!dropped.size) return messages;
-  const kept = [];
-  for (const message of messages) {
-    const resultId = message?.toolCallId || message?.tool_call_id;
-    if (resultId && dropped.has(resultId)) continue;
-    if (Array.isArray(message?.toolCalls) && message.toolCalls.length) {
-      const remaining = message.toolCalls.filter((call) => !dropped.has(call.id));
-      if (!remaining.length && !hasContent(message)) continue;
-      kept.push(remaining.length === message.toolCalls.length ? message : { ...message, toolCalls: remaining });
-      continue;
-    }
-    kept.push(message);
-  }
-  return kept;
-}
-function hasContent(message) {
-  const content = message?.content;
-  if (typeof content === "string") return content.trim() !== "";
-  return Array.isArray(content) ? content.length > 0 : content != null;
-}
-
-// ../agent-sdk/src/timestamps.js
-import { createHash } from "node:crypto";
-import { chmod as chmod2, mkdir as mkdir2, readFile as readFile2, readdir as readdir2, rename as rename2, stat as stat2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
-import path2 from "node:path";
+// ../agent-sdk/src/attachments.js
+import { createHash as createHash2 } from "node:crypto";
+import fs from "node:fs";
+import nodePath from "node:path";
 
 // ../agent-sdk/src/hooks/state.js
 import { mkdir, readFile, readdir, rename, stat, unlink, writeFile, chmod } from "node:fs/promises";
@@ -924,7 +1132,10 @@ function createTranscriptCheckpointStore({
         return {
           initialized: parsed.initialized === true,
           uploadedCount: nonNegativeInteger(parsed.uploadedCount),
-          ...Array.isArray(parsed.nativeMessageIds) ? { nativeMessageIds: parsed.nativeMessageIds } : {}
+          ...Array.isArray(parsed.nativeMessageIds) ? { nativeMessageIds: parsed.nativeMessageIds } : {},
+          // The message shape the count was taken in (legacy-shape.js);
+          // absent in a checkpoint an earlier release wrote.
+          ...positiveInteger(parsed.shape) ? { shape: parsed.shape } : {}
         };
       } catch (error) {
         if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
@@ -936,9 +1147,103 @@ function createTranscriptCheckpointStore({
       const file = fileFor(stateId);
       const next = { initialized: true, uploadedCount: nonNegativeInteger(uploadedCount) };
       if (Array.isArray(identity.nativeMessageIds)) next.nativeMessageIds = identity.nativeMessageIds;
+      if (positiveInteger(identity.shape)) next.shape = identity.shape;
       await writeState(file, next);
       await pruneStaleStateFiles(stateDir, file);
       return next;
+    }
+  };
+}
+var DROP_LOCK_WAIT_MS = 2e3;
+var MAX_REPORTED_DROPS = 256;
+var FINGERPRINT_RE = /^[0-9a-f]{16}$/;
+function createDropLedger({ stateDir = DEFAULT_STATE_DIR, lockWaitMs = DROP_LOCK_WAIT_MS } = {}) {
+  const fileFor = (sessionId) => path.join(stateDir, `${sanitizeSessionId(sessionId)}.drops.json`);
+  const read = async (file) => {
+    try {
+      const parsed = JSON.parse(await readFile(file, "utf8"));
+      return Array.isArray(parsed?.reported) ? parsed.reported.filter((f) => typeof f === "string" && FINGERPRINT_RE.test(f)) : [];
+    } catch (error) {
+      if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+      return [];
+    }
+  };
+  return {
+    read(sessionId) {
+      return read(fileFor(sessionId));
+    },
+    async add(sessionId, fingerprints) {
+      const fresh = (Array.isArray(fingerprints) ? fingerprints : []).filter((f) => typeof f === "string" && FINGERPRINT_RE.test(f));
+      if (!fresh.length) return false;
+      await mkdir(stateDir, { recursive: true, mode: 448 });
+      const file = fileFor(sessionId);
+      const lock = `${file}.lock`;
+      if (!await acquireLock(lock, lockWaitMs)) return false;
+      try {
+        const known = await read(file);
+        const seen = new Set(known);
+        const next = [...known, ...fresh.filter((f) => !seen.has(f))].slice(-MAX_REPORTED_DROPS);
+        await writeState(file, { reported: next });
+        return true;
+      } finally {
+        await unlink(lock).catch(() => {
+        });
+      }
+    }
+  };
+}
+function createAttachmentRetryLedger({ stateDir = DEFAULT_STATE_DIR, lockWaitMs = DROP_LOCK_WAIT_MS } = {}) {
+  const fileFor = (sessionId) => path.join(stateDir, `${sanitizeSessionId(sessionId)}.attachment-retries.json`);
+  const read = async (file) => {
+    try {
+      const parsed = JSON.parse(await readFile(file, "utf8"));
+      const out = {};
+      for (const [sha, entry2] of Object.entries(parsed?.files || {})) {
+        if (!/^[0-9a-f]{64}$/.test(sha)) continue;
+        const attempts = Number(entry2?.attempts);
+        const firstAt = Number(entry2?.firstAt);
+        if (Number.isSafeInteger(attempts) && attempts > 0 && Number.isFinite(firstAt)) out[sha] = { attempts, firstAt };
+      }
+      return out;
+    } catch (error) {
+      if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
+      return {};
+    }
+  };
+  const update = async (sessionId, change) => {
+    await mkdir(stateDir, { recursive: true, mode: 448 });
+    const file = fileFor(sessionId);
+    const lock = `${file}.lock`;
+    if (!await acquireLock(lock, lockWaitMs)) throw new Error(`everme_attachment_retry_lock_timeout:${sanitizeSessionId(sessionId)}`);
+    try {
+      const files = await read(file);
+      const result = change(files);
+      if (Object.keys(files).length) await writeState(file, { files });
+      else await unlink(file).catch(() => {
+      });
+      return result;
+    } finally {
+      await unlink(lock).catch(() => {
+      });
+    }
+  };
+  return {
+    read(sessionId) {
+      return read(fileFor(sessionId));
+    },
+    /** Counts one more failure of the file; returns its { attempts, firstAt }. */
+    record(sessionId, sha256, now = Date.now()) {
+      return update(sessionId, (files) => {
+        const entry2 = files[sha256] || { attempts: 0, firstAt: now };
+        files[sha256] = { attempts: entry2.attempts + 1, firstAt: entry2.firstAt };
+        return files[sha256];
+      });
+    },
+    /** Forgets the files (delivered, or given up). */
+    clear(sessionId, sha256s) {
+      return update(sessionId, (files) => {
+        for (const sha of sha256s) delete files[sha];
+      });
     }
   };
 }
@@ -951,7 +1256,11 @@ async function readState(file) {
       uploadedCount: nonNegativeInteger(parsed.uploadedCount),
       pendingTurn: pendingTurn(parsed.pendingTurn),
       lostTurns: nonNegativeInteger(parsed.lostTurns),
-      ...typeof parsed.stopStored === "boolean" ? { stopStored: parsed.stopStored } : {}
+      ...typeof parsed.stopStored === "boolean" ? { stopStored: parsed.stopStored } : {},
+      // The message shape uploadedCount was taken in (legacy-shape.js).
+      ...positiveInteger(parsed.messageShape) ? { messageShape: parsed.messageShape } : {},
+      // A SessionStart saw this session begin (runtime.js markSeenFromStart).
+      ...parsed.seenFromStart === true ? { seenFromStart: true } : {}
     };
   } catch (error) {
     if (error?.code !== "ENOENT" && !(error instanceof SyntaxError)) throw error;
@@ -963,6 +1272,9 @@ function pendingTurn(value) {
   const startedAt = nonNegativeInteger(value.startedAt);
   if (!startedAt) return null;
   return { startedAt, turnId: typeof value.turnId === "string" ? value.turnId : "" };
+}
+function positiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0;
 }
 function nonNegativeInteger(value) {
   return Number.isSafeInteger(value) && value >= 0 ? value : 0;
@@ -1000,7 +1312,881 @@ function sanitizeSessionId(sessionId) {
   return sanitized || "default";
 }
 
+// ../agent-sdk/src/attachments.js
+var MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+var MAX_ATTACHMENTS_PER_MESSAGE = 100;
+var WRITE_RESERVE_MS = 1e4;
+var WRITE_RESERVE_SHARE = 0.4;
+function writeReserveMs(budgetMs) {
+  if (!Number.isFinite(budgetMs) || budgetMs <= 0) return WRITE_RESERVE_MS;
+  return Math.min(WRITE_RESERVE_MS, Math.floor(budgetMs * WRITE_RESERVE_SHARE));
+}
+var MAX_NAME_CHARS2 = 200;
+var FORMATS = Object.freeze({
+  png: ["image/png", "image", "png"],
+  jpg: ["image/jpeg", "image", "jpeg"],
+  jpeg: ["image/jpeg", "image", "jpeg"],
+  webp: ["image/webp", "image", "webp"],
+  bmp: ["image/bmp", "image", "bmp"],
+  tif: ["image/tiff", "image", "tiff"],
+  tiff: ["image/tiff", "image", "tiff"],
+  svg: ["image/svg+xml", "image", "text"],
+  pdf: ["application/pdf", "pdf", "pdf"],
+  docx: ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "doc", "zip"],
+  xlsx: ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "doc", "zip"],
+  pptx: ["application/vnd.openxmlformats-officedocument.presentationml.presentation", "doc", "zip"],
+  odt: ["application/vnd.oasis.opendocument.text", "doc", "zip"],
+  ods: ["application/vnd.oasis.opendocument.spreadsheet", "doc", "zip"],
+  odp: ["application/vnd.oasis.opendocument.presentation", "doc", "zip"],
+  pages: ["application/vnd.apple.pages", "doc", "zip"],
+  key: ["application/vnd.apple.keynote", "doc", "zip"],
+  numbers: ["application/vnd.apple.numbers", "doc", "zip"],
+  doc: ["application/msword", "doc", "ole"],
+  xls: ["application/vnd.ms-excel", "doc", "ole"],
+  ppt: ["application/vnd.ms-powerpoint", "doc", "ole"],
+  rtf: ["application/rtf", "doc", "rtf"],
+  html: ["text/html", "html", "text"],
+  htm: ["text/html", "html", "text"],
+  eml: ["message/rfc822", "email", "text"],
+  txt: ["text/plain", "doc", "text"],
+  md: ["text/markdown", "doc", "text"],
+  csv: ["text/csv", "doc", "text"],
+  mp3: ["audio/mpeg", "audio", "mp3"],
+  wav: ["audio/wav", "audio", "wav"],
+  m4a: ["audio/mp4", "audio", "m4a"],
+  aac: ["audio/aac", "audio", "adts"],
+  aiff: ["audio/aiff", "audio", "aiff"],
+  amr: ["audio/amr", "audio", "amr"],
+  ogg: ["audio/ogg", "audio", "ogg"],
+  flac: ["audio/flac", "audio", "flac"]
+});
+var SINGLE_FORMAT_FAMILIES = Object.freeze({
+  png: "png",
+  jpeg: "jpg",
+  webp: "webp",
+  bmp: "bmp",
+  tiff: "tiff",
+  pdf: "pdf",
+  rtf: "rtf",
+  mp3: "mp3",
+  wav: "wav",
+  m4a: "m4a",
+  adts: "aac",
+  aiff: "aiff",
+  amr: "amr",
+  ogg: "ogg",
+  flac: "flac"
+});
+var PLAIN_TEXT_EXTS = /* @__PURE__ */ new Set(["txt", "md", "csv"]);
+var WEAK_FAMILIES = /* @__PURE__ */ new Set(["bmp", "mp3", "adts"]);
+var M4A_BRANDS = /* @__PURE__ */ new Set(["M4A ", "M4B ", "M4P ", "F4A ", "F4B "]);
+var GENERIC_FTYP_BRANDS = /* @__PURE__ */ new Set(["isom", "iso2", "iso3", "iso4", "iso5", "iso6", "mp41", "mp42", "3gp4", "3gp5", "3gp6", "3g2a"]);
+var SUFFIX_PICKS_THE_FORMAT = /* @__PURE__ */ new Set(["zip", "ole", "text"]);
+var CANONICAL_EXT = Object.freeze(Object.entries(FORMATS).reduce((out, [ext, [mediaType]]) => {
+  if (!out[mediaType]) out[mediaType] = ext;
+  return out;
+}, { "image/tiff": "tiff" }));
+var MEDIA_TYPE_ALIASES = Object.freeze({
+  "image/jpg": "image/jpeg",
+  "image/pjpeg": "image/jpeg",
+  "image/x-ms-bmp": "image/bmp",
+  "image/x-bmp": "image/bmp",
+  "text/rtf": "application/rtf",
+  "audio/mp3": "audio/mpeg",
+  "audio/x-wav": "audio/wav",
+  "audio/wave": "audio/wav",
+  "audio/vnd.wave": "audio/wav",
+  "audio/x-m4a": "audio/mp4",
+  "audio/m4a": "audio/mp4",
+  "audio/x-aac": "audio/aac",
+  "audio/x-aiff": "audio/aiff",
+  "audio/x-flac": "audio/flac",
+  "audio/opus": "audio/ogg",
+  "text/x-markdown": "text/markdown",
+  "text/x-csv": "text/csv",
+  "application/csv": "text/csv"
+});
+var SUFFIX_ALIASES = Object.freeze({ opus: "ogg", oga: "ogg" });
+var REFUSED_SUFFIXES = /* @__PURE__ */ new Set([
+  "gif",
+  "heic",
+  "heif",
+  "msg",
+  "markdown",
+  "mp4",
+  "m4v",
+  "mov",
+  "avi",
+  "mkv",
+  "webm",
+  "wmv",
+  "flv",
+  "3gp",
+  "mpg",
+  "mpeg"
+]);
+var HASH_MISS = 42901;
+var BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+var DATA_URL_RE = /^data:([^;,]*)((?:;[^;,]*)*),(.*)$/s;
+var capabilityCache = /* @__PURE__ */ new WeakMap();
+var CAPABILITY_FAILURE_TTL_MS = 6e4;
+function normalizeMediaType(value) {
+  const t = String(value || "").split(";")[0].trim().toLowerCase();
+  return MEDIA_TYPE_ALIASES[t] || t;
+}
+function baseName2(name) {
+  const s = String(name || "");
+  const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  return (i >= 0 ? s.slice(i + 1) : s).trim().replace(/\.+$/, "");
+}
+function fileMarker(name) {
+  const base = baseName2(String(name ?? "").replace(/[\r\n]+/g, " ")).replace(/[[\]]/g, "");
+  return `[File: ${base || "file"}]`;
+}
+function suffixOf(base) {
+  const dot = base.lastIndexOf(".");
+  if (dot <= 0 || dot === base.length - 1) return "";
+  return base.slice(dot + 1).toLowerCase();
+}
+function isAttachmentExt(ext) {
+  return Object.hasOwn(FORMATS, String(ext || "").toLowerCase());
+}
+var formatOf = (ext) => ({ ext, mediaType: FORMATS[ext][0], itemType: FORMATS[ext][1] });
+function attachmentFormatFor({ mediaType, name } = {}) {
+  const suffix = suffixOf(baseName2(name));
+  if (REFUSED_SUFFIXES.has(suffix)) return null;
+  if (Object.hasOwn(FORMATS, suffix)) return formatOf(suffix);
+  if (Object.hasOwn(SUFFIX_ALIASES, suffix)) return formatOf(SUFFIX_ALIASES[suffix]);
+  const ext = CANONICAL_EXT[normalizeMediaType(mediaType)];
+  return ext ? formatOf(ext) : null;
+}
+function at(bytes2, offset, magic) {
+  if (bytes2.length < offset + magic.length) return false;
+  for (let i = 0; i < magic.length; i += 1) {
+    if (bytes2[offset + i] !== magic.charCodeAt(i)) return false;
+  }
+  return true;
+}
+var UTF8 = new TextDecoder("utf-8", { fatal: true });
+var XML_PROLOG = /^\uFEFF?(?:[ \t\r\n]|<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE(?:[^[>]|\[[^\]]*\])*>)*/;
+function isSvgDocument(bytes2) {
+  const text = UTF8.decode(bytes2);
+  const rest = text.slice(XML_PROLOG.exec(text)[0].length);
+  return /^<svg[ \t\r\n/>]/.test(rest);
+}
+function isUTF8Text(bytes2) {
+  if (!bytes2.length || bytes2.includes(0)) return false;
+  try {
+    UTF8.decode(bytes2);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function sniffFamily(bytes2) {
+  if (at(bytes2, 0, "PNG")) return "png";
+  if (at(bytes2, 0, "ÿØÿ")) return "jpeg";
+  if (at(bytes2, 0, "RIFF") && at(bytes2, 8, "WEBP")) return "webp";
+  if (at(bytes2, 0, "RIFF") && at(bytes2, 8, "WAVE")) return "wav";
+  if (at(bytes2, 0, "BM")) return "bmp";
+  if (at(bytes2, 0, "II*\0") || at(bytes2, 0, "MM\0*")) return "tiff";
+  if (at(bytes2, 0, "%PDF-")) return "pdf";
+  if (at(bytes2, 0, "PK")) return "zip";
+  if (at(bytes2, 0, "ÐÏà")) return "ole";
+  if (at(bytes2, 0, "{\\rtf")) return "rtf";
+  if (at(bytes2, 0, "ID3")) return "mp3";
+  if (at(bytes2, 0, "FORM") && (at(bytes2, 8, "AIFF") || at(bytes2, 8, "AIFC"))) return "aiff";
+  if (at(bytes2, 0, "#!AMR")) return "amr";
+  if (at(bytes2, 0, "OggS")) return "ogg";
+  if (at(bytes2, 0, "fLaC")) return "flac";
+  if (at(bytes2, 4, "ftyp") && bytes2.length >= 12) {
+    const brand = String.fromCharCode(...bytes2.subarray(8, 12));
+    if (M4A_BRANDS.has(brand)) return "m4a";
+    return GENERIC_FTYP_BRANDS.has(brand) ? "ftyp" : "";
+  }
+  if (bytes2.length >= 2 && bytes2[0] === 255 && (bytes2[1] & 240) === 240) return (bytes2[1] & 6) === 0 ? "adts" : "mp3";
+  if (bytes2.length >= 2 && bytes2[0] === 255 && (bytes2[1] & 224) === 224 && (bytes2[1] & 6) !== 0) return "mp3";
+  return isUTF8Text(bytes2) ? "text" : "";
+}
+function matchFormat(claimed, bytes2, byName) {
+  const family = sniffFamily(bytes2);
+  if (claimed) {
+    const [, , claimedFamily] = FORMATS[claimed];
+    if (claimedFamily === "text") {
+      if (isUTF8Text(bytes2)) {
+        if (claimed !== "svg" || isSvgDocument(bytes2)) return formatOf(claimed);
+        if (byName) return null;
+      } else if (PLAIN_TEXT_EXTS.has(claimed) ? WEAK_FAMILIES.has(family) : byName) {
+        return null;
+      }
+    } else {
+      if (claimedFamily === family || claimedFamily === "m4a" && family === "ftyp" && byName) return formatOf(claimed);
+      if (byName && SUFFIX_PICKS_THE_FORMAT.has(claimedFamily)) return null;
+    }
+  }
+  const ext = SINGLE_FORMAT_FAMILIES[family];
+  return ext ? formatOf(ext) : null;
+}
+function attachmentName(raw, sha256, ext) {
+  const generated = `attachment-${sha256.slice(0, 12)}.${ext}`;
+  const base = baseName2(raw);
+  let name = `${base}.${ext}`;
+  const suffix = suffixOf(`_${base}`);
+  if (suffix && Object.hasOwn(FORMATS, suffix)) {
+    name = base.slice(0, base.length - suffix.length) + ext;
+  }
+  if (name.slice(0, -(ext.length + 1)) === "" || [...name].length > MAX_NAME_CHARS2) return generated;
+  return name;
+}
+function decodeBase64(data, drop) {
+  if (typeof data !== "string") return drop("no_bytes");
+  const clean = data.replace(/\s+/g, "");
+  if (!clean) return drop("no_bytes");
+  if (clean.length % 4 === 1 || !BASE64_RE.test(clean)) return drop("invalid_bytes");
+  if (Math.floor(clean.length * 3 / 4) > MAX_ATTACHMENT_BYTES + 3) return drop("over_limit");
+  const bytes2 = Buffer.from(clean, "base64");
+  if (!bytes2.length) return drop("no_bytes");
+  if (bytes2.length > MAX_ATTACHMENT_BYTES) return drop("over_limit");
+  return bytes2;
+}
+function dropper(onDrop, name = "") {
+  return (reason) => {
+    try {
+      if (typeof onDrop === "function") onDrop(reason);
+      else reportAttachmentDrop(reason, { name });
+    } catch {
+    }
+    return null;
+  };
+}
+function parseDataURL(url) {
+  if (typeof url !== "string") return null;
+  const m = DATA_URL_RE.exec(url);
+  if (!m || !m[2].split(";").includes("base64")) return null;
+  return { mediaType: m[1], data: m[3] };
+}
+function fromBytes(bytes2, claimed, rawName) {
+  const format = matchFormat(claimed, bytes2, isAttachmentExt(suffixOf(baseName2(rawName))));
+  if (!format) return null;
+  const sha256 = createHash2("sha256").update(bytes2).digest("hex");
+  const attachment = { mediaType: format.mediaType, base64: bytes2.toString("base64"), name: attachmentName(rawName, sha256, format.ext), sha256 };
+  const fileName = baseName2(rawName);
+  if (fileName) Object.defineProperty(attachment, "fileName", { value: fileName });
+  return attachment;
+}
+var urlOf = (v) => typeof v === "string" ? v : v && typeof v === "object" && typeof v.url === "string" ? v.url : null;
+var blockName = (block) => typeof block.filename === "string" ? block.filename : typeof block.name === "string" ? block.name : "";
+function inlineOf(block) {
+  const name = blockName(block);
+  if (block.source && typeof block.source === "object") {
+    if (block.source.type !== "base64") return { unsupported: true, name };
+    return { mediaType: block.source.media_type, data: block.source.data, name };
+  }
+  if (block.type === "image" && typeof block.data === "string") return { mediaType: block.mimeType, data: block.data, name };
+  const imageURL = urlOf(block.image_url) ?? urlOf(block.imageUrl);
+  const url = imageURL ?? (typeof block.url === "string" ? block.url : null);
+  if (url === null) return null;
+  const parsed = parseDataURL(url);
+  if (!parsed) return null;
+  const mediaType = block.type === "file" && block.mime ? block.mime : parsed.mediaType;
+  return { mediaType, data: parsed.data, name };
+}
+function attachmentFromBlock(block, options) {
+  if (!block || typeof block !== "object") return null;
+  const inline = inlineOf(block);
+  if (!inline) return null;
+  const drop = dropper(options?.onDrop, inline.name);
+  if (inline.unsupported) return drop("unsupported_source");
+  if (REFUSED_SUFFIXES.has(suffixOf(baseName2(inline.name)))) return drop("refused_format");
+  const bytes2 = decodeBase64(inline.data, drop);
+  if (!bytes2) return null;
+  return fromBytes(bytes2, attachmentFormatFor(inline)?.ext || "", inline.name) || drop("format_mismatch");
+}
+function inside(root, file) {
+  const rel = nodePath.relative(root, file);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${nodePath.sep}`) && !nodePath.isAbsolute(rel);
+}
+var OPEN_CHECKED = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+function readCapped(real) {
+  const fd = fs.openSync(real, OPEN_CHECKED);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size === 0 || st.size > MAX_ATTACHMENT_BYTES) return null;
+    const buf = Buffer.allocUnsafe(st.size + 1);
+    let total = 0;
+    for (; ; ) {
+      if (total === buf.length) return null;
+      const n = fs.readSync(fd, buf, total, buf.length - total, null);
+      if (n === 0) break;
+      total += n;
+    }
+    return total ? buf.subarray(0, total) : null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+function lazyFromFile(real, format, rawName) {
+  let loaded;
+  let dropReason = "";
+  const load = () => {
+    if (loaded === void 0) {
+      try {
+        const bytes2 = readCapped(real);
+        loaded = bytes2 ? fromBytes(bytes2, format.ext, rawName) : null;
+        if (!bytes2) dropReason = "changed";
+        else if (!loaded) dropReason = FORMATS[format.ext][2] === "text" && !isUTF8Text(bytes2) ? "not_utf8_text" : "format_mismatch";
+      } catch (err) {
+        loaded = null;
+        dropReason = err?.code === "ENOENT" ? "missing" : "unreadable";
+      }
+    }
+    return loaded;
+  };
+  const attachment = {};
+  Object.defineProperty(attachment, "mediaType", { enumerable: true, get: () => loaded?.mediaType ?? format.mediaType });
+  for (const key of ["base64", "name", "sha256"]) {
+    Object.defineProperty(attachment, key, { enumerable: true, get: () => load()?.[key] ?? "" });
+  }
+  Object.defineProperty(attachment, "dropReason", { get: () => dropReason });
+  Object.defineProperty(attachment, "fileName", { value: baseName2(rawName) });
+  return attachment;
+}
+var fsReason = (err) => err?.code === "ENOENT" || err?.code === "ENOTDIR" ? "missing" : "unreadable";
+function attachmentFromPath(filePath, { roots, name, mediaType, onDrop } = {}) {
+  const drop = dropper(onDrop, typeof name === "string" && name ? name : typeof filePath === "string" ? filePath : "");
+  try {
+    if (typeof filePath !== "string" || !filePath || !Array.isArray(roots)) return null;
+    const rawName = typeof name === "string" && name ? name : nodePath.basename(filePath);
+    const format = attachmentFormatFor({ mediaType, name: rawName });
+    if (!format) return drop("refused_format");
+    let real;
+    try {
+      real = fs.realpathSync(filePath);
+    } catch (err) {
+      return drop(fsReason(err));
+    }
+    const allowed = roots.some((root) => {
+      if (typeof root !== "string" || !root) return false;
+      try {
+        return inside(fs.realpathSync(root), real);
+      } catch {
+        return false;
+      }
+    });
+    if (!allowed) return drop("outside_roots");
+    const st = fs.statSync(real);
+    if (!st.isFile()) return drop("not_a_file");
+    if (st.size === 0) return drop("empty");
+    if (st.size > MAX_ATTACHMENT_BYTES) return drop("over_limit");
+    return lazyFromFile(real, format, rawName);
+  } catch (err) {
+    return drop(fsReason(err));
+  }
+}
+function attachmentFromNamedFile(filePath, { name, mediaType, onDrop } = {}) {
+  const drop = dropper(onDrop, typeof name === "string" && name ? name : typeof filePath === "string" ? filePath : "");
+  try {
+    if (typeof filePath !== "string" || !filePath || typeof name !== "string" || !name) return null;
+    let real;
+    try {
+      real = fs.realpathSync(filePath);
+    } catch (err) {
+      return drop(fsReason(err));
+    }
+    if (suffixOf(baseName2(real)) !== suffixOf(baseName2(name))) return drop("suffix_mismatch");
+    return attachmentFromPath(real, { roots: [nodePath.dirname(real)], name, mediaType, onDrop });
+  } catch (err) {
+    return drop(fsReason(err));
+  }
+}
+function isNetworkPath(p) {
+  return /^[\\/]{2}/.test(p);
+}
+function hasHiddenSegment(real) {
+  return real.split(/[\\/]/).some((segment) => segment.startsWith("."));
+}
+function attachmentFromUserFile(filePath, { name, mediaType, hostRoots = [], onDrop } = {}) {
+  const drop = dropper(onDrop, typeof name === "string" && name ? name : typeof filePath === "string" ? filePath : "");
+  try {
+    if (typeof filePath !== "string" || !nodePath.isAbsolute(filePath)) return drop("not_absolute");
+    if (isNetworkPath(filePath)) return drop("network_path");
+    let real;
+    try {
+      real = fs.realpathSync(filePath);
+    } catch (err) {
+      return drop(fsReason(err));
+    }
+    if (hasHiddenSegment(real)) {
+      const allowed = (Array.isArray(hostRoots) ? hostRoots : []).some((root) => {
+        if (typeof root !== "string" || !root) return false;
+        try {
+          return inside(fs.realpathSync(root), real);
+        } catch {
+          return false;
+        }
+      });
+      if (!allowed) return drop("hidden_path");
+    }
+    return attachmentFromNamedFile(real, { name, mediaType, onDrop });
+  } catch (err) {
+    return drop(fsReason(err));
+  }
+}
+async function supportsAttachments(client, log) {
+  const cached = capabilityCache.get(client);
+  if (cached && (cached.failedAt === void 0 || Date.now() - cached.failedAt < CAPABILITY_FAILURE_TTL_MS)) {
+    return cached.supported;
+  }
+  const timeoutMs = attachmentBudgetMs(TIMEOUT_MS, client);
+  if (!timeoutMs) throw new NoTimeLeft();
+  try {
+    const result = await client.request("POST", "/mem/capabilities", {}, { timeoutMs });
+    const supported = Array.isArray(result?.capabilities) && result.capabilities.includes("attachments");
+    capabilityCache.set(client, { supported });
+    return supported;
+  } catch (err) {
+    log.warn?.(`[everme] capabilities unavailable; attachments skipped errno=${err?.code || 0} status=${err?.httpStatus || 0} type=${err?.type || ""}`);
+    capabilityCache.set(client, { supported: false, failedAt: Date.now() });
+    return false;
+  }
+}
+function sha256Of(attachment) {
+  if (typeof attachment.sha256 === "string" && /^[0-9a-f]{64}$/.test(attachment.sha256)) return attachment.sha256;
+  return createHash2("sha256").update(Buffer.from(attachment.base64, "base64")).digest("hex");
+}
+function form(fields, file) {
+  const fd = new FormData();
+  for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+  if (file) fd.append("file", file.blob, file.name);
+  return fd;
+}
+var REJECT_CODES = /* @__PURE__ */ new Set([42902, 42904]);
+var REJECT_STATUSES = /* @__PURE__ */ new Set([400, 403, 413]);
+var ACCOUNT_SUSPENDED = 20103;
+var isCredentialCode = (code) => code >= 3e4 && code < 30400 || code === ACCOUNT_SUSPENDED;
+function isRejection(err) {
+  if (!err || typeof err !== "object") return false;
+  const code = Number(err.code) || 0;
+  if (REJECT_CODES.has(code)) return true;
+  if (isCredentialCode(code)) return false;
+  return REJECT_STATUSES.has(err.httpStatus);
+}
+var UPSTREAM_UNAVAILABLE_STATUSES = /* @__PURE__ */ new Set([502, 503, 504]);
+var UPSTREAM_RETRY_DELAYS_MS = Object.freeze([1e3, 3e3]);
+var MAX_UPSTREAM_ATTEMPTS = 3;
+var UPSTREAM_RETRY_WINDOW_MS = 30 * 60 * 1e3;
+function isUpstreamUnavailable(err) {
+  if (!err || typeof err !== "object" || err.type === "timeout") return false;
+  if (UPSTREAM_UNAVAILABLE_STATUSES.has(err.httpStatus)) return true;
+  return err.type === "upstream" && !err.httpStatus && !(Number(err.code) > 0);
+}
+function defaultRetryLedger() {
+  return createAttachmentRetryLedger({ stateDir: process.env.EVERME_STATE_DIR || DEFAULT_STATE_DIR });
+}
+var isTimeout = (err) => err?.type === "timeout" || err?.name === "AbortError" || err?.name === "TimeoutError";
+var ByteUploadTimeout = class extends Error {
+};
+var NoTimeLeft = class extends Error {
+};
+var AttachmentsDeferredError = class extends Error {
+  constructor(count) {
+    super(`everme attachments: no time left for ${count} file(s); the write waits for the next try`);
+    this.name = "AttachmentsDeferredError";
+  }
+};
+function attachmentBudgetMs(limitMs, client, now = Date.now()) {
+  const { deadlineAt } = client;
+  if (!deadlineAt) return limitMs;
+  const left = deadlineAt - now - writeReserveMs(client.deadlineBudgetMs);
+  return left < MIN_REQUEST_BUDGET_MS ? 0 : Math.min(limitMs, left);
+}
+async function sendWithin(client, fields, file, limitMs) {
+  const timeoutMs = attachmentBudgetMs(limitMs, client);
+  if (!timeoutMs) throw new NoTimeLeft();
+  try {
+    return await client.requestForm("/mem/attachments", form(fields, file), { timeoutMs });
+  } catch (err) {
+    if (timeoutMs < limitMs && isTimeout(err)) throw new NoTimeLeft();
+    throw err;
+  }
+}
+var hasAttachments = (m) => Array.isArray(m?.attachments) && m.attachments.length > 0;
+var hasUploadKeys = (m) => m !== null && typeof m === "object" && "markerText" in m;
+function withoutUploadKeys(m) {
+  if (!hasUploadKeys(m)) return m;
+  const { markerText: _markerText, ...rest } = m;
+  return rest;
+}
+var readable = (attachment) => typeof attachment?.base64 === "string" && attachment.base64 !== "";
+function nameOf(attachment) {
+  return String(attachment?.name || attachment?.fileName || "");
+}
+function logName(attachment) {
+  const name = baseName2(attachment?.name || attachment?.fileName || "");
+  return JSON.stringify(name.length > 120 ? `${name.slice(0, 120)}…` : name);
+}
+function limitName(attachment) {
+  const name = baseName2(attachment?.fileName || attachment?.name || "");
+  if (name) return name;
+  return typeof attachment?.sha256 === "string" && attachment.sha256 ? `attachment-${attachment.sha256.slice(0, 12)}` : "";
+}
+function boundedName(name) {
+  return name.length > 120 ? `${name.slice(0, 120)}…` : name;
+}
+function withLimitMarkers(message, over) {
+  if (!over.length) return message;
+  const text = typeof message.content === "string" ? message.content : extractText(message.content);
+  const markers = [...new Set(over.map((attachment) => fileMarker(limitName(attachment))))].filter((marker) => !text.includes(marker));
+  if (!markers.length) return message;
+  return { ...message, content: text ? `${text}
+${markers.join("\n")}` : markers.join("\n") };
+}
+var TEXT_TOKEN_RE = /\[File: [^\]\n]*\]|\s+|[^\s[]+|\[/g;
+var FILE_MARKER_RE = /^\[File: [^\]\n]*\]$/;
+var SPACE_RE = /^\s+$/;
+var MAX_ALIGN_CELLS = 1e6;
+function partlyDelivered(text, markerText, attachments, delivered) {
+  const files = attachments.map((attachment, i2) => {
+    const name = baseName2(attachment?.fileName || attachment?.name || "");
+    return { name, marker: name && fileMarker(name), delivered: delivered[i2] === true };
+  }).filter((file) => file.name);
+  const owners = (token2) => files.filter((file) => file.marker === token2);
+  const isDelivered = (token2) => {
+    const own = owners(token2);
+    return own.length > 0 && own.every((file) => file.delivered);
+  };
+  const marked = markerText.match(TEXT_TOKEN_RE) || [];
+  const plain = text.match(TEXT_TOKEN_RE) || [];
+  let head = 0;
+  while (head < marked.length && head < plain.length && marked[head] === plain[head]) head += 1;
+  let endM = marked.length;
+  let endP = plain.length;
+  while (endM > head && endP > head && marked[endM - 1] === plain[endP - 1]) {
+    endM -= 1;
+    endP -= 1;
+  }
+  const a = marked.slice(head, endM);
+  const b = plain.slice(head, endP);
+  if ((a.length + 1) * (b.length + 1) > MAX_ALIGN_CELLS) return markerText;
+  const w = b.length + 1;
+  const lcs = new Uint32Array((a.length + 1) * w);
+  for (let i2 = a.length - 1; i2 >= 0; i2 -= 1) {
+    for (let j2 = b.length - 1; j2 >= 0; j2 -= 1) {
+      lcs[i2 * w + j2] = a[i2] === b[j2] ? lcs[(i2 + 1) * w + j2 + 1] + 1 : Math.max(lcs[(i2 + 1) * w + j2], lcs[i2 * w + j2 + 1]);
+    }
+  }
+  const out = marked.slice(0, head);
+  let partM = [];
+  let partP = [];
+  const flush = () => {
+    if (!partM.length && !partP.length) return;
+    const markers = partM.filter((token2) => FILE_MARKER_RE.test(token2));
+    let some = false;
+    let all = true;
+    if (markers.length) {
+      for (const marker of markers) {
+        if (isDelivered(marker)) some = true;
+        else all = false;
+      }
+    } else {
+      const named = files.filter((file) => partM.some((token2) => token2.includes(file.name)));
+      some = named.length > 0 && named.every((file) => file.delivered);
+      all = some;
+    }
+    if (all && some) out.push(...partP);
+    else if (!some) out.push(...partM);
+    else {
+      for (let k = 0; k < partM.length; k += 1) {
+        if (!FILE_MARKER_RE.test(partM[k]) || !isDelivered(partM[k])) {
+          out.push(partM[k]);
+          continue;
+        }
+        if (k + 1 < partM.length && SPACE_RE.test(partM[k + 1])) k += 1;
+        else if (out.length && SPACE_RE.test(out[out.length - 1])) out.pop();
+      }
+    }
+    partM = [];
+    partP = [];
+  };
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      flush();
+      out.push(a[i]);
+      i += 1;
+      j += 1;
+    } else if (j >= b.length || i < a.length && lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) {
+      partM.push(a[i]);
+      i += 1;
+    } else {
+      partP.push(b[j]);
+      j += 1;
+    }
+  }
+  flush();
+  out.push(...marked.slice(endM));
+  return out.join("");
+}
+async function retryingUpstream(client, send, delays) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await send();
+    } catch (err) {
+      const delay = delays[attempt];
+      if (!isUpstreamUnavailable(err) || delay === void 0) throw err;
+      if (client.deadlineAt && attachmentBudgetMs(TIMEOUT_MS, client, Date.now() + delay) === 0) throw err;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+async function uploadOne(client, conversationId, attachment, delays = UPSTREAM_RETRY_DELAYS_MS) {
+  const sha256 = sha256Of(attachment);
+  const name = attachment.name || `attachment-${sha256.slice(0, 12)}`;
+  const fields = { conversationId, sha256, name };
+  let info;
+  try {
+    info = await retryingUpstream(client, () => sendWithin(client, fields, null, TIMEOUT_MS), delays);
+  } catch (err) {
+    if (!(err?.httpStatus === 404 && err?.code === HASH_MISS)) throw err;
+    const blob = new Blob([Buffer.from(attachment.base64, "base64")], { type: attachment.mediaType });
+    try {
+      info = await retryingUpstream(client, () => sendWithin(client, fields, { blob, name }, UPLOAD_TIMEOUT_MS), delays);
+    } catch (uploadErr) {
+      if (isTimeout(uploadErr)) throw new ByteUploadTimeout(uploadErr?.message || "timed out");
+      throw uploadErr;
+    }
+  }
+  return {
+    type: info.itemType,
+    uri: info.uri,
+    name: info.name,
+    ext: info.ext,
+    source_info: { size: info.sizeBytes, sha256: info.sha256 }
+  };
+}
+async function resolveAttachments(client, {
+  conversationId,
+  messages,
+  retryLedger,
+  retryDelaysMs = UPSTREAM_RETRY_DELAYS_MS,
+  now = Date.now,
+  sentOnce = false
+}, log = {}) {
+  if (!Array.isArray(messages)) return messages;
+  if (!messages.some(hasAttachments)) return messages.some(hasUploadKeys) ? messages.map(withoutUploadKeys) : messages;
+  let ledger = retryLedger;
+  const retries = () => ledger ??= defaultRetryLedger();
+  let failedBefore;
+  const sent = [];
+  let outOfTime = false;
+  const skipped = [];
+  const defer = client?.deferOutOfTime === true && sentOnce !== true;
+  const deferred = [];
+  let supported = false;
+  try {
+    supported = await supportsAttachments(client, log);
+  } catch (err) {
+    if (!(err instanceof NoTimeLeft)) throw err;
+    outOfTime = true;
+  }
+  const uploaded = /* @__PURE__ */ new Map();
+  const out = [];
+  for (const msg of messages) {
+    if (!hasAttachments(msg)) {
+      out.push(withoutUploadKeys(msg));
+      continue;
+    }
+    const { attachments, markerText, ...rest } = msg;
+    const at2 = Number.isFinite(msg.timestamp) ? msg.timestamp : void 0;
+    const delivered = attachments.map(() => false);
+    const settle = () => {
+      if (typeof markerText !== "string" || delivered.every(Boolean)) return rest;
+      if (!delivered.some(Boolean)) return { ...rest, content: markerText };
+      return { ...rest, content: partlyDelivered(extractText(rest.content), markerText, attachments, delivered) };
+    };
+    const capped = attachments.slice(0, MAX_ATTACHMENTS_PER_MESSAGE);
+    if (outOfTime) skipped.push(...capped.map((attachment) => ({ name: nameOf(attachment), at: at2, attachment })));
+    if (!supported || outOfTime) {
+      if (!outOfTime) for (const attachment of capped) countAttachmentDrop("no_capability", "", nameOf(attachment), at2);
+      out.push(settle());
+      continue;
+    }
+    const kept = attachments.slice(0, MAX_ATTACHMENTS_PER_MESSAGE);
+    const over = attachments.slice(kept.length);
+    for (const attachment of over) {
+      log.warn?.(`[everme] attachment dropped reason=per_message_limit max=${MAX_ATTACHMENTS_PER_MESSAGE} name=${JSON.stringify(boundedName(limitName(attachment)))}`);
+      countAttachmentDrop("per_message_limit", "", limitName(attachment), at2);
+    }
+    const contentItems = [];
+    for (const [index, attachment] of kept.entries()) {
+      if (outOfTime) {
+        skipped.push({ name: nameOf(attachment), at: at2, attachment });
+        continue;
+      }
+      if (!readable(attachment)) {
+        log.warn?.(`[everme] attachment dropped reason=${attachment?.dropReason || "no_bytes"} name=${logName(attachment)}`);
+        countAttachmentDrop(attachment?.dropReason || "no_bytes", "", nameOf(attachment), at2);
+        continue;
+      }
+      const key = sha256Of(attachment);
+      if (!uploaded.has(key)) {
+        try {
+          uploaded.set(key, await uploadOne(client, conversationId, attachment, retryDelaysMs));
+          sent.push(key);
+        } catch (err) {
+          if (err instanceof NoTimeLeft) {
+            outOfTime = true;
+            skipped.push({ name: nameOf(attachment), at: at2, attachment });
+            continue;
+          }
+          if (err instanceof ByteUploadTimeout && defer) {
+            uploaded.set(key, null);
+            deferred.push({ key, name: nameOf(attachment), at: at2, reason: "upload_timeout" });
+            continue;
+          }
+          if (err instanceof ByteUploadTimeout) {
+            uploaded.set(key, null);
+            log.warn?.(`[everme] attachment upload timed out; dropped sha256=${key.slice(0, 12)}`);
+            countAttachmentDrop("upload_timeout", "", nameOf(attachment), at2);
+            continue;
+          }
+          if (isUpstreamUnavailable(err) && sentOnce === true) {
+            uploaded.set(key, null);
+            countAttachmentDrop("upstream_unavailable", "", nameOf(attachment), at2);
+            log.warn?.(`[everme] attachment dropped reason=upstream_unavailable sent_once=true errno=${err.code || 0} status=${err.httpStatus || 0} sha256=${key.slice(0, 12)} name=${logName(attachment)}`);
+            continue;
+          }
+          if (isUpstreamUnavailable(err)) {
+            const { attempts, firstAt } = await retries().record(conversationId, key, now());
+            if (attempts < MAX_UPSTREAM_ATTEMPTS && now() - firstAt < UPSTREAM_RETRY_WINDOW_MS) {
+              log.warn?.(`[everme] attachment upload failed; the write waits for the next try errno=${err.code || 0} status=${err.httpStatus || 0} attempt=${attempts} sha256=${key.slice(0, 12)}`);
+              throw err;
+            }
+            await retries().clear(conversationId, [key]);
+            uploaded.set(key, null);
+            countAttachmentDrop("upstream_unavailable", "", nameOf(attachment), at2);
+            log.warn?.(`[everme] attachment dropped reason=upstream_unavailable attempts=${attempts} errno=${err.code || 0} status=${err.httpStatus || 0} sha256=${key.slice(0, 12)} name=${logName(attachment)}`);
+            continue;
+          }
+          if (!isRejection(err)) throw err;
+          uploaded.set(key, null);
+          countAttachmentDrop("rejected", "", nameOf(attachment), at2);
+          log.warn?.(`[everme] attachment rejected errno=${err.code || 0} status=${err.httpStatus || 0} sha256=${key.slice(0, 12)} name=${logName(attachment)} message=${JSON.stringify(boundedDiagnostic(err.message, 200))}`);
+        }
+      }
+      if (uploaded.get(key)) {
+        contentItems.push(uploaded.get(key));
+        delivered[index] = true;
+      }
+    }
+    log.debug?.(`[everme] attachments uploaded count=${contentItems.length}`);
+    const settled = withLimitMarkers(settle(), over);
+    out.push(contentItems.length ? { ...settled, contentItems } : settled);
+  }
+  if (defer && (skipped.length || deferred.length)) {
+    const late = [
+      ...skipped.filter(({ attachment }) => readable(attachment)).map(({ attachment, name, at: at2 }) => ({ key: sha256Of(attachment), name, at: at2, reason: "no_time_left" })),
+      ...deferred
+    ];
+    let again = false;
+    for (const file of late) {
+      const { attempts, firstAt } = await retries().record(conversationId, file.key, now());
+      if (attempts < MAX_UPSTREAM_ATTEMPTS && now() - firstAt < UPSTREAM_RETRY_WINDOW_MS) again = true;
+    }
+    if (again) {
+      log.warn?.(`[everme] attachments not sent; no time left, the write waits for the next try count=${late.length}`);
+      throw new AttachmentsDeferredError(late.length);
+    }
+    await retries().clear(conversationId, late.map((file) => file.key));
+    for (const { name, at: at2, reason } of deferred) countAttachmentDrop(reason, "", name, at2);
+  }
+  if (skipped.length) {
+    log.warn?.(`[everme] attachments dropped; no time left before the write count=${skipped.length} reserveMs=${writeReserveMs(client.deadlineBudgetMs)}`);
+    for (const { name, at: at2 } of skipped) countAttachmentDrop("no_time_left", "", name, at2);
+  }
+  if (sent.length) {
+    try {
+      failedBefore ??= await retries().read(conversationId);
+      const done = sent.filter((key) => failedBefore[key]);
+      if (done.length) await retries().clear(conversationId, done);
+    } catch {
+    }
+  }
+  return out;
+}
+
+// ../agent-sdk/src/everme-injection.js
+var EVERME_MEMORY_TOOLS = /* @__PURE__ */ new Set(["mem_context", "mem_search", "mem_skill", "mem_save_turn", "mem_save_fact"]);
+var MCP_RESOURCE_TOOLS = /* @__PURE__ */ new Set(["read_mcp_resource", "list_mcp_resources"]);
+function isEvermeMcpServer(value) {
+  const text = String(value || "").trim().toLowerCase();
+  if (!text) return false;
+  return text.split(/[_\-./:]+/).some((token2) => token2 === "everme" || token2 === "everos");
+}
+function splitMcpToolName(value) {
+  const name = String(value || "").trim().toLowerCase();
+  const sep = name.lastIndexOf("__");
+  return sep >= 0 ? [name.slice(0, sep), name.slice(sep + 2)] : ["", name];
+}
+function decodeArguments(value) {
+  if (value && typeof value === "object") return value;
+  if (typeof value !== "string" || !value.trim()) return {};
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+function isEvermeMemoryTool(call) {
+  if (!call) return false;
+  const namespace = String(call.namespace || "").trim();
+  if (namespace) return isEvermeMcpServer(namespace);
+  const [server, base] = splitMcpToolName(call.name);
+  if (server) return isEvermeMcpServer(server);
+  if (!base) return false;
+  if (EVERME_MEMORY_TOOLS.has(base)) return true;
+  if (!MCP_RESOURCE_TOOLS.has(base)) return false;
+  const args = decodeArguments(call.arguments ?? call.input);
+  return isEvermeMcpServer(args.server) || String(args.uri || "").trim().startsWith("mem://");
+}
+function dropEvermeMemoryToolPairs(messages) {
+  if (!Array.isArray(messages) || !messages.length) return messages;
+  const dropped = /* @__PURE__ */ new Set();
+  for (const message of messages) {
+    for (const call of Array.isArray(message?.toolCalls) ? message.toolCalls : []) {
+      if (isEvermeMemoryTool(call)) dropped.add(call.id);
+    }
+    if ((message?.toolCallId || message?.tool_call_id) && isEvermeMemoryTool({ name: message?.toolName, namespace: message?.namespace })) {
+      dropped.add(message.toolCallId || message.tool_call_id);
+    }
+  }
+  if (!dropped.size) return messages;
+  const kept = [];
+  for (const message of messages) {
+    const resultId = message?.toolCallId || message?.tool_call_id;
+    if (resultId && dropped.has(resultId)) continue;
+    if (Array.isArray(message?.toolCalls) && message.toolCalls.length) {
+      const remaining = message.toolCalls.filter((call) => !dropped.has(call.id));
+      if (!remaining.length && !hasContent(message)) continue;
+      kept.push(remaining.length === message.toolCalls.length ? message : { ...message, toolCalls: remaining });
+      continue;
+    }
+    kept.push(message);
+  }
+  return kept;
+}
+function hasContent(message) {
+  const content = message?.content;
+  if (typeof content === "string") return content.trim() !== "";
+  return Array.isArray(content) ? content.length > 0 : content != null;
+}
+
 // ../agent-sdk/src/timestamps.js
+import { createHash as createHash3 } from "node:crypto";
+import { chmod as chmod2, mkdir as mkdir2, readFile as readFile2, readdir as readdir2, rename as rename2, stat as stat2, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
+import path2 from "node:path";
 var LEDGER_DIR = "timestamps";
 var LEDGER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
 var LEDGER_MAX_ENTRIES = 4096;
@@ -1014,12 +2200,14 @@ function hostTimestamp(value) {
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : null;
 }
-async function resolveFallbackTimestamps({ conversationId, messages, ledger, now = Date.now() }) {
+async function resolveFallbackTimestamps({ conversationId, messages, ledger, baseTurn, turnKey, now = Date.now() }) {
   const out = new Array(messages.length).fill(void 0);
   const host = messages.map((message) => hostTimestamp(message?.timestamp));
   if (host.every((value) => value !== null)) return out;
-  const keys = fallbackKeys(conversationId, messages);
+  const keys = fallbackKeys(conversationId, messages, { baseTurn, turnKey });
   await ledger.withConversation(conversationId, (entries) => {
+    let floor = -Infinity;
+    for (const value of entries.values()) if (Number.isFinite(value) && value > floor) floor = value;
     let previous = null;
     for (let i = 0; i < messages.length; i += 1) {
       if (host[i] !== null) {
@@ -1028,8 +2216,9 @@ async function resolveFallbackTimestamps({ conversationId, messages, ledger, now
       }
       let value = entries.get(keys[i]);
       if (!Number.isFinite(value)) {
-        value = previous === null ? now + i : Math.max(now + i, previous + 1);
+        value = Math.max(now + i, previous === null ? -Infinity : previous + 1, floor + 1);
         entries.set(keys[i], value);
+        floor = value;
       }
       out[i] = value;
       previous = value;
@@ -1037,17 +2226,23 @@ async function resolveFallbackTimestamps({ conversationId, messages, ledger, now
   });
   return out;
 }
-function fallbackKeys(conversationId, messages) {
+function fallbackKeys(conversationId, messages, { baseTurn, turnKey } = {}) {
   const keys = new Array(messages.length);
+  const ordinals = Number.isInteger(baseTurn) && baseTurn >= 0 ? turnOrdinals(messages) : null;
+  const named = !ordinals && (typeof turnKey === "string" || Number.isInteger(turnKey)) && String(turnKey) ? `k${createHash3("sha256").update(String(turnKey)).digest("hex").slice(0, 16)}` : "";
+  const seen = /* @__PURE__ */ new Map();
   let start = 0;
   const close = (end) => {
     if (end <= start) return;
-    const digest = createHash("sha256").update(String(conversationId ?? ""));
+    const turn = ordinals ? `t${baseTurn + ordinals[start]}` : named || "t";
+    const digest = createHash3("sha256").update(String(conversationId ?? ""));
     for (let i = start; i < end; i += 1) digest.update("\n").update(signature(messages[i]));
-    const segment = digest.digest("hex").slice(0, 32);
+    const segment = `${turn}:${digest.digest("hex").slice(0, 32)}`;
+    const repeat = seen.get(segment) ?? 0;
+    seen.set(segment, repeat + 1);
     for (let i = start; i < end; i += 1) {
       const nativeId = messages[i]?.nativeId;
-      keys[i] = typeof nativeId === "string" && nativeId ? `id:${nativeId}` : `${segment}:${i - start}`;
+      keys[i] = typeof nativeId === "string" && nativeId ? `id:${nativeId}` : `${segment}:${repeat}:${i - start}`;
     }
   };
   for (let i = 0; i < messages.length; i += 1) {
@@ -1066,7 +2261,8 @@ function signature(message) {
       message.role ?? "",
       message.content ?? null,
       message.toolCallId ?? message.tool_call_id ?? "",
-      message.toolCalls ?? null
+      message.toolCalls ?? null,
+      hostTimestamp(message.timestamp)
     ]);
   } catch {
     return String(message.role ?? "");
@@ -1112,12 +2308,12 @@ function createTimestampLedger({
         const entries = new Map(stored.map(([key, value]) => [key, value]));
         const before = new Set(entries.keys());
         fn(entries);
-        const assignedAt = new Map(stored.map(([key, , at]) => [key, at]));
+        const assignedAt = new Map(stored.map(([key, , at2]) => [key, at2]));
         const rows = [];
         for (const [key, value] of entries) {
-          const at = before.has(key) ? assignedAt.get(key) : now;
-          if (Number.isFinite(at) && now - at > maxAgeMs) continue;
-          rows.push([key, value, Number.isFinite(at) ? at : now]);
+          const at2 = before.has(key) ? assignedAt.get(key) : now;
+          if (Number.isFinite(at2) && now - at2 > maxAgeMs) continue;
+          rows.push([key, value, Number.isFinite(at2) ? at2 : now]);
         }
         rows.sort((a, b) => a[2] - b[2]);
         await writeLedger(file, rows.slice(Math.max(0, rows.length - maxEntries)));
@@ -1133,7 +2329,7 @@ function createTimestampLedger({
   };
 }
 function fileKey(conversationId) {
-  return createHash("sha256").update(String(conversationId ?? "")).digest("hex").slice(0, 40);
+  return createHash3("sha256").update(String(conversationId ?? "")).digest("hex").slice(0, 40);
 }
 async function readLedger(file) {
   try {
@@ -1168,6 +2364,54 @@ async function sweep(dir, maxAgeMs, now) {
   } catch {
   }
 }
+function missingTimestamp(position) {
+  return -Math.trunc(position) - 1;
+}
+function resolveMissingTimestamps(messages, { start = 0, fallbackBase = 0 } = {}) {
+  if (!Array.isArray(messages)) return messages;
+  const time = (m) => Number.isFinite(m?.timestamp) ? m.timestamp : 0;
+  let firstHost = -1;
+  let missing = false;
+  messages.forEach((m, i) => {
+    const ts = time(m);
+    if (ts < 0) missing = true;
+    else if (firstHost < 0 && ts > 0) firstHost = i;
+  });
+  if (!missing) return messages;
+  let leading = 0;
+  let prev = 0;
+  for (let i = 0; i < messages.length && (firstHost < 0 || i < firstHost); i += 1) {
+    const ts = time(messages[i]);
+    if (ts < 0 && ts !== prev) {
+      leading += 1;
+      prev = ts;
+    }
+  }
+  let base;
+  if (start > 0 && (firstHost < 0 || start + leading < time(messages[firstHost]))) base = start;
+  else if (firstHost >= 0) base = time(messages[firstHost]) - leading - 1;
+  else base = fallbackBase > 0 ? fallbackBase : 0;
+  let last = base;
+  let step = 0;
+  prev = 0;
+  for (const m of messages) {
+    const ts = time(m);
+    if (ts >= 0) {
+      if (ts > 0) {
+        last = ts;
+        step = 0;
+        prev = 0;
+      }
+      continue;
+    }
+    if (ts !== prev) {
+      step += 1;
+      prev = ts;
+    }
+    m.timestamp = last + step;
+  }
+  return messages;
+}
 
 // ../agent-sdk/src/agent-memory.js
 var processTimestampLedger = createMemoryTimestampLedger();
@@ -1187,7 +2431,7 @@ function logValue(value, maxChars = LOG_ID_MAX_CHARS) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
 }
-async function saveAgentMemory(client, { conversationId, messages = [], flush = true, sync = false, channel, turns, baseTurn, taskBatching = false, deduplication, syncScope, timestampLedger, timeoutMs } = {}, log = { info() {
+async function saveAgentMemory(client, { conversationId, messages = [], flush = true, sync = false, channel, turns, baseTurn, turnKey, taskBatching = false, deduplication, syncScope, timestampLedger, timeoutMs, sentOnce = false } = {}, log = { info() {
 }, warn() {
 } }) {
   if (!conversationId) {
@@ -1195,14 +2439,17 @@ async function saveAgentMemory(client, { conversationId, messages = [], flush = 
     return null;
   }
   const flushOnly = flush === true && messages.length === 0;
-  const stamp2 = Date.now();
   messages = dropEvermeMemoryToolPairs(messages);
+  messages = await resolveAttachments(client, { conversationId, messages, sentOnce }, log);
+  const stamp2 = Date.now();
   let fallbacks;
   try {
     fallbacks = await resolveFallbackTimestamps({
       conversationId,
       messages,
       ledger: timestampLedger || processTimestampLedger,
+      baseTurn,
+      turnKey,
       now: stamp2
     });
   } catch (error) {
@@ -1285,6 +2532,10 @@ function convertAgentMessage(msg, fallbackTimestamp) {
   const timestamp = hostTimestamp(msg.timestamp) ?? fallbackTimestamp;
   if (msg.role === AGENT_MEMORY_ROLES.USER) {
     const content = cap(extractText(msg.content).trim());
+    if (Array.isArray(msg.contentItems) && msg.contentItems.length) {
+      const items = content ? [{ type: "text", text: content }, ...msg.contentItems] : [...msg.contentItems];
+      return { role: AGENT_MEMORY_ROLES.USER, timestamp, content: items };
+    }
     if (content) return { role: AGENT_MEMORY_ROLES.USER, timestamp, content };
     return msg.placeholder === true ? { role: AGENT_MEMORY_ROLES.USER, timestamp, content: "" } : null;
   }
@@ -1353,6 +2604,10 @@ function cap(text) {
 var CONDUCTOR_BLOCK = /^<system_instruction>[\s\S]*?<\/system_instruction>/;
 var OPENBOT_BLOCK = /^<(openbot_saved_memories|openbot_saved_memories_update|openbot_section_teammates|openbot_agent_instructions|openbot_saved_logins|openbot_turn_style|openbot_steer|openbot_background_wake)>\n[\s\S]*?\n<\/\1>/;
 var CURSOR_ENVELOPE = /^(?:<timestamp>[^<\n]*<\/timestamp>\n)?<user_query>\n?([\s\S]*?)\n?<\/user_query>$/;
+var PASTED_CONTENT = /<pasted_content id="[^"\n]*">\n?([\s\S]*?)\n?<\/pasted_content(?: id="[^"\n]*")?>/g;
+function withoutPastedContent(text) {
+  return String(text ?? "").replace(PASTED_CONTENT, (_whole, body) => body);
+}
 var HERDR_STATUS = /^<hc>\S+(?: [^\n]*)? (?:is blocked \(|hit an error|exited \()[\s\S]*(?:See|Read): hc read \S+<\/hc>$/;
 function humanTextFromWrappers(text) {
   let rest = String(text ?? "").trim();
@@ -1363,8 +2618,56 @@ function humanTextFromWrappers(text) {
   }
   const cursor = rest.match(CURSOR_ENVELOPE);
   if (cursor) rest = cursor[1].trim();
+  rest = withoutPastedContent(rest).trim();
   if (HERDR_STATUS.test(rest)) return "";
   return rest === String(text ?? "").trim() ? text : rest;
+}
+
+// ../agent-sdk/src/legacy-shape.js
+var ABSENT = "legacyAbsent";
+var CARRIED = "legacyCarried";
+function alignLegacyCheckpoint(messages, uploadedCount) {
+  if (!Array.isArray(messages) || !(uploadedCount > 0)) return { uploadedCount, moved: 0 };
+  let boundary = uploadedCount;
+  if (messages.some((m) => m?.[ABSENT] === true)) {
+    let kept = 0;
+    boundary = -1;
+    for (let i = 0; i < messages.length; i += 1) {
+      if (messages[i]?.[ABSENT] === true) continue;
+      kept += 1;
+      if (kept === uploadedCount) {
+        boundary = i + 1;
+        break;
+      }
+    }
+    if (boundary < 0) return { uploadedCount: messages.length + uploadedCount - kept, moved: 0 };
+  }
+  const pending = [];
+  for (let i = 0; i < Math.min(boundary, messages.length); i += 1) {
+    const message = messages[i];
+    const files2 = Array.isArray(message?.attachments) ? message.attachments : [];
+    const count = message?.[ABSENT] === true ? files2.length : Math.min(files2.length, message?.[CARRIED] || 0);
+    if (!count) continue;
+    const carrier = messages.findIndex((m, j) => j > i && m?.role === "user" && m?.[ABSENT] !== true);
+    if (carrier >= 0 && carrier < boundary) continue;
+    pending.push({ index: i, count });
+  }
+  if (!pending.length) return { uploadedCount: boundary, moved: 0 };
+  const target = messages.findIndex((m, j) => j >= boundary && m?.role === "user");
+  if (target < 0) return { uploadedCount: pending[0].index, moved: 0 };
+  const into = messages[target];
+  const files = [];
+  const markers = [];
+  for (const { index, count } of pending) {
+    const from = messages[index];
+    files.push(...from.attachments.slice(from.attachments.length - count));
+    from.attachments = from.attachments.slice(0, from.attachments.length - count);
+    if (typeof from.markerText === "string" && from.markerText) markers.push(from.markerText);
+  }
+  const ownText = typeof into.markerText === "string" ? into.markerText : typeof into.content === "string" ? into.content : "";
+  into.attachments = [...files, ...Array.isArray(into.attachments) ? into.attachments : []];
+  if (markers.length) into.markerText = [...markers, ownText].filter(Boolean).join("\n");
+  return { uploadedCount: boundary, moved: files.length };
 }
 
 // ../agent-sdk/src/hooks/skill-cache.js
@@ -1466,7 +2769,13 @@ var MEMORY_TYPE_LABELS = Object.freeze({
   [MEMORY_TYPES.AGENT_MEMORY]: "agent",
   [MEMORY_TYPES.RAW_MESSAGE]: "recent"
 });
-function buildMemoryPrompt(memoriesOrBundle, { wrapInCodeBlock = false, sections: requestedSections, skillFetch = false } = {}) {
+function buildMemoryPrompt(memoriesOrBundle, {
+  wrapInCodeBlock = false,
+  sections: requestedSections,
+  skillFetch = false,
+  episodeMaxChars = EPISODE_MAX_CHARS,
+  maxChars = 0
+} = {}) {
   const bundle = Array.isArray(memoriesOrBundle) ? { memories: memoriesOrBundle } : memoriesOrBundle || {};
   const enabled = {
     episodes: true,
@@ -1476,7 +2785,7 @@ function buildMemoryPrompt(memoriesOrBundle, { wrapInCodeBlock = false, sections
     ...requestedSections
   };
   const sections = [];
-  const episodes = (bundle.memories || []).map(formatRow).filter(Boolean);
+  const episodes = (bundle.memories || []).map((m) => formatRow(m, episodeMaxChars)).filter(Boolean);
   if (enabled.episodes && episodes.length) sections.push(["### Episodic memory", ...episodes].join("\n"));
   const profiles = (bundle.profiles || []).map(formatProfile).filter(Boolean);
   if (enabled.profiles && profiles.length) sections.push(["### User profile", ...profiles].join("\n"));
@@ -1489,15 +2798,27 @@ function buildMemoryPrompt(memoriesOrBundle, { wrapInCodeBlock = false, sections
   if (enabled.rawMessages && raw.length) sections.push(["### Recent unextracted transcript — provisional, not a stable memory", ...raw].join("\n"));
   if (!sections.length) return "";
   const trailer = enabled.skills && skills.length ? [SKILLS_FOOTER] : [];
-  const body = ["## Relevant memory", ...sections, ...trailer].join("\n\n");
+  const full = ["## Relevant memory", ...sections, ...trailer].join("\n\n");
+  const body = maxChars > 0 ? capSearchResult(full, maxChars) : full;
   return wrapInCodeBlock ? "```memory\n" + body + "\n```" : body;
 }
-function formatRow(m) {
+var CUT_MARK = " …[truncated]";
+var CUT_RESERVE = 120;
+function capSearchResult(body, max) {
+  if (body.length <= max) return body;
+  const head = body.slice(0, Math.max(0, max - CUT_RESERVE));
+  const hidden = body.slice(head.length).split("\n").slice(1).filter((line) => line.startsWith("- ")).length;
+  const note = hidden ? `
+
+_(${hidden} more entries not shown: the result is capped at ${max} characters)_` : "";
+  return `${head.trimEnd()}${CUT_MARK}${note}`;
+}
+function formatRow(m, max = EPISODE_MAX_CHARS) {
   if (!m) return "";
   const label = MEMORY_TYPE_LABELS[m.type] || m.type || "memory";
   const text = m.episode || m.summary || m.content || m.text || "";
   if (!text) return "";
-  return `- [${label}] ${oneLine(text, EPISODE_MAX_CHARS)}`;
+  return `- [${label}] ${oneLine(text, max)}`;
 }
 function formatProfile(p) {
   if (!p) return "";
@@ -1594,6 +2915,8 @@ function filterEpisodesByScore(memories, minScore) {
 }
 
 // ../agent-sdk/src/hooks/query.js
+import fs2 from "node:fs";
+import os2 from "node:os";
 var FOLD_MARKER = "[...]";
 var MAX_PASTE_RUN_CHARS = 400;
 var STRIP_RULES = [
@@ -1621,6 +2944,35 @@ var STRIP_RULES = [
   // Attachment / tool-output envelopes some hosts inline.
   ["attachment", /<(?:attachment|tool_result|function_results)>[\s\S]*?<\/(?:attachment|tool_result|function_results)>/gi]
 ];
+var QUOTED_PATH_RE = /"((?:\/|[A-Za-z]:[\\/])[^"\n]*[\\/]([^"\n\\/]+))"/g;
+var POSIX_PATH_RE = /(?<=^|[\s"'(\[<=@:])\/(?:[^\s/"'<>[\]()]+\/)+([^\s/"'<>[\]()]+)/g;
+var WINDOWS_PATH_RE = /(?<=^|[\s"'(\[<=@:])[A-Za-z]:\\(?:[^\s\\"'<>]+\\)+([^\s\\"'<>]+)/g;
+var PATH_TAIL_RE = /[.,;:!?)\]。，；：！？）]+$/;
+var PLACEHOLDER_RE = /\[Image #\d+\]/g;
+var FILE_BLOCK_RE = /<file name="([^"\n]+)">[\s\S]*?<\/file>/g;
+var LOCAL_ROOT_RE = /^(?:\/(?:Users|home)\/[^/]+\/|\/root\/|\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)\/|[A-Za-z]:\\Users\\[^\\]+\\)/;
+function under(root, p) {
+  return Boolean(root) && root.length > 1 && (p.startsWith(`${root}/`) || p.startsWith(`${root}\\`));
+}
+var MOUNT_ROOT_RE = /^\/(?:Volumes|mnt|media|net|Network|run\/media)\//;
+function localFile(p) {
+  if (LOCAL_ROOT_RE.test(p) || under(os2.homedir(), p) || under(os2.tmpdir(), p)) return true;
+  if (!attachmentFormatFor({ name: p }) || MOUNT_ROOT_RE.test(p)) return false;
+  try {
+    return fs2.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+function withoutLocalPaths(text) {
+  const keepName = (whole, name) => {
+    const tail = PATH_TAIL_RE.exec(name)?.[0] || "";
+    const file = whole.slice(0, whole.length - tail.length);
+    if (!localFile(file)) return whole;
+    return `${name.slice(0, name.length - tail.length)}${tail}`;
+  };
+  return text.replace(QUOTED_PATH_RE, (whole, p, name) => localFile(p) ? `"${name}"` : whole).replace(POSIX_PATH_RE, keepName).replace(WINDOWS_PATH_RE, keepName);
+}
 var LEADING_COMMAND_RE = /^\s*\/[^\s]+(?:\s+|$)/u;
 var FENCED_CODE_RE = /```[\s\S]*?(?:```|$)/g;
 var LONG_RUN_RE = /\S{400,}/gu;
@@ -1636,6 +2988,10 @@ function extractUserIntent(text) {
   for (const [name, pattern] of STRIP_RULES) {
     drop(name, working.replace(pattern, " "));
   }
+  drop("paste_wrapper", withoutPastedContent(working));
+  drop("placeholder", working.replace(PLACEHOLDER_RE, " "));
+  drop("file", working.replace(FILE_BLOCK_RE, (_whole, name) => ` ${name.split(/[\\/]/).pop()} `));
+  drop("path", withoutLocalPaths(working));
   drop("code", working.replace(FENCED_CODE_RE, ` ${FOLD_MARKER} `));
   drop("command", working.replace(LEADING_COMMAND_RE, ""));
   drop("paste", working.replace(LONG_RUN_RE, (run) => `${run.slice(0, MAX_PASTE_RUN_CHARS)} ${FOLD_MARKER}`));
@@ -1664,6 +3020,10 @@ var MIN_TELEMETRY_BUDGET_MS = 1500;
 function turnDeliveryEvent({ outcome, code = "" }) {
   return { event: "turn_delivery", channel: "hooks", outcome, ...code ? { code } : {} };
 }
+function attachmentDroppedEvent({ reason, code = "" }) {
+  return { event: "attachment_dropped", channel: "hooks", outcome: reason, ...code ? { code } : {} };
+}
+var MAX_DROP_EVENTS = 4;
 function hookDegradedEvent({ hookEvent, code = "" }) {
   return { event: "hook_degraded", channel: "hooks", hookEvent, ...code ? { code } : {} };
 }
@@ -1685,6 +3045,7 @@ function createTelemetry({ client, config = {}, now = Date.now } = {}) {
     enabled,
     async report(event) {
       if (!enabled || !event) return false;
+      if (typeof client.unreachable === "function" && client.unreachable()) return false;
       const timeoutMs = telemetryTimeoutMs(config.deadlineAt, now());
       if (!timeoutMs) return false;
       try {
@@ -1875,7 +3236,8 @@ async function runStore({
   if (typeof adapter.readStoreBatches === "function") {
     let result;
     const critical = async () => {
-      const batches = await adapter.readStoreBatches(input, { checkpointStore, stateDir, resumeFromStart: Boolean(pending) });
+      const seenFromStart = (perTurn ? previous : sessionState ? await sessionState.read(sessionId) : {})?.seenFromStart === true;
+      const batches = await adapter.readStoreBatches(input, { checkpointStore, stateDir, resumeFromStart: Boolean(pending) || seenFromStart });
       if (!Array.isArray(batches)) return;
       result = await runStoreBatches({
         batches,
@@ -1910,6 +3272,7 @@ async function runStore({
     return { block: "", count: 0 };
   }
   const state = await counter.peek(sessionId, turnId);
+  const turnKey = turnId || `n${state.count}`;
   if (state.duplicate) {
     log.info?.(`[everme] store stage=skip reason=duplicate sessionId=${logId(sessionId)} turnId=${logId(turnId)}`);
     await clearMarker(sessionState, sessionId);
@@ -1939,20 +3302,23 @@ async function runStore({
       turns: perTurn ? 1 : completedUserTurns(turn.messages),
       taskBatching: adapter.taskBatching === true,
       timestampLedger,
-      timeoutMs: writeTimeoutMs
+      timeoutMs: writeTimeoutMs,
+      // This path reads the last turn only, so a failed write is never sent
+      // again: a file the upstream cannot take is dropped, the text written.
+      sentOnce: true
     }, log),
     flush: (conversationId) => flushAgentMemory(client, { conversationId, timeoutMs: writeTimeoutMs }, log),
     diagnostic,
     rethrowOnError: true
   });
   if (config.flushMode === "legacy") {
-    const saved2 = await runtime.flushSession({ conversationId: sessionId, messages });
+    const saved2 = await runtime.flushSession({ conversationId: sessionId, messages, turnKey });
     await counter.commit(sessionId, turnId, { pendingTurn: null });
     await reportRecovery(telemetry, retryOfPending);
     return { block: "", count: messages.length, flushed: true, status: saved2?.status, requestId: saved2?.requestId };
   }
   const saved = await writeOrDropMarker(
-    () => runtime.enqueueTurn({ conversationId: sessionId, messages }),
+    () => runtime.enqueueTurn({ conversationId: sessionId, messages, turnKey }),
     sessionState,
     sessionId
   );
@@ -2108,10 +3474,16 @@ async function runBoundaryFlush({
     rethrowOnError: true
   });
   if (typeof adapter?.readSessionBatches === "function") {
-    const batches = await adapter.readSessionBatches(input, { checkpointStore, stateDir });
-    if (Array.isArray(batches)) {
+    let result;
+    const critical = async () => {
+      const seenFromStart = sessionState ? (await sessionState.read(input.sessionId))?.seenFromStart === true : false;
+      const batches = await adapter.readSessionBatches(input, { checkpointStore, stateDir, resumeFromStart: seenFromStart });
+      if (!Array.isArray(batches)) return;
       const ready = batches.filter((batch) => batch && typeof batch.conversationId === "string" && batch.conversationId && Array.isArray(batch.messages) && batch.messages.length);
-      if (!ready.length) return { block: "", count: 0, skipped: true };
+      if (!ready.length) {
+        result = { block: "", count: 0, skipped: true };
+        return;
+      }
       let count = 0;
       let requestId;
       for (const batch of ready) {
@@ -2119,22 +3491,31 @@ async function runBoundaryFlush({
         requestId = saved?.requestId || requestId;
         count += batch.messages.length;
         if (batch.checkpoint && checkpointStore) {
-          await checkpointStore.commit(batch.checkpoint.stateId, batch.checkpoint.uploadedCount);
+          await checkpointStore.commit(batch.checkpoint.stateId, batch.checkpoint.uploadedCount, batch.checkpoint);
         }
       }
-      return { block: "", count, flushed: true, requestId };
+      if (sessionState && adapter.turnBoundary === "stop") await sessionState.patch(input.sessionId, { pendingTurn: null });
+      result = { block: "", count, flushed: true, requestId };
+    };
+    if (typeof checkpointStore?.withSession === "function") {
+      await checkpointStore.withSession(`${adapter.platform}:${input.sessionId}`, critical);
+    } else {
+      await critical();
     }
+    if (result !== void 0) return result;
   }
   if (typeof adapter?.readSession === "function") {
     const messages = await adapter.readSession(input);
     if (!Array.isArray(messages) || !messages.length) return { block: "", count: 0 };
-    const uploadedCount = sessionState ? (await sessionState.read(input.sessionId)).uploadedCount : 0;
+    const stored = sessionState ? await sessionState.read(input.sessionId) : { uploadedCount: 0 };
+    const shape = Number.isSafeInteger(adapter?.messageShape) && adapter.messageShape > 0 ? adapter.messageShape : 0;
+    const uploadedCount = shape && stored.uploadedCount > 0 && stored.messageShape !== shape ? alignLegacyCheckpoint(messages, stored.uploadedCount).uploadedCount : stored.uploadedCount;
     const delta = uploadedCount > 0 ? messages.slice(uploadedCount) : messages;
     if (!delta.length) return { block: "", count: 0, skipped: true };
     const baseTurn = uploadedCount > 0 ? turnOrdinals(messages)[uploadedCount] : 0;
     const turns = completedTurns([delta], 0, baseTurn);
     const saved = adapter?.boundaryFlush === false ? await runtime.enqueueTurn({ conversationId: input.sessionId, messages: delta, baseTurn, turns }) : await runtime.flushSession({ conversationId: input.sessionId, messages: delta, baseTurn, turns });
-    if (sessionState) await sessionState.patch(input.sessionId, { uploadedCount: messages.length });
+    if (sessionState) await sessionState.patch(input.sessionId, { uploadedCount: messages.length, ...shape ? { messageShape: shape } : {} });
     return {
       block: "",
       count: delta.length,
@@ -2168,7 +3549,7 @@ function withClientIdentity(config, adapter) {
 async function runHook(event, rawInput, adapter, deps = {}) {
   const stopWatchdog = startHookWatchdog({
     event: adapter?.mapEvent?.(event) || event,
-    budgetMs: deps.detached === true ? DETACHED_HOOK_BUDGET_MS : hookBudgetMs(adapter?.mapEvent?.(event) || event),
+    budgetMs: deps.detached === true ? deps.budgetMs ?? DETACHED_HOOK_BUDGET_MS : hookBudgetMs(adapter?.mapEvent?.(event) || event),
     onExpire: (line) => {
       try {
         process.stderr.write(`${line}
@@ -2221,12 +3602,14 @@ async function runHostHook(event, rawInput, adapter, deps = {}) {
   let telemetry = null;
   let degradedEvent = hostEvent;
   let brand = brandOf(deps.baseEnv || process.env);
+  let drops = { state: void 0, sessionId: "" };
   try {
     const canonicalEvent = adapter.mapEvent?.(hostEvent) || hostEvent;
     degradedEvent = canonicalEvent;
     const input = await adapter.normalizeInput(rawInput || {}, hostEvent);
     const env = deps.env || await loadRuntimeEnv(adapter, deps.baseEnv || process.env);
     brand = brandOf(env);
+    drops = { state: dropLedgerFor(deps, env), sessionId: typeof input?.sessionId === "string" ? input.sessionId : "" };
     if (env.EVERME_STATE_DIR) process.env.EVERME_STATE_DIR = env.EVERME_STATE_DIR;
     const baseConfig = deps.config || requireOperation(deps.resolveConfig, "resolveConfig")(env);
     if (!baseConfig.isConfigured) return formatOutput(adapter, hostEvent, result, brand);
@@ -2235,16 +3618,17 @@ async function runHostHook(event, rawInput, adapter, deps = {}) {
     }
     const detached = deps.detached === true;
     const budgetMs = deps.budgetMs !== void 0 ? deps.budgetMs : detached ? DETACHED_HOOK_BUDGET_MS : hookBudgetMs(canonicalEvent);
-    const config = withClientIdentity(
-      budgetMs ? { ...baseConfig, deadlineAt: Date.now() + budgetMs } : baseConfig,
-      adapter
-    );
+    const timed = budgetMs ? { ...baseConfig, deadlineAt: Date.now() + budgetMs, deadlineBudgetMs: budgetMs } : baseConfig;
+    const deferOutOfTime = detached || deps.deferOutOfTime === true;
+    const config = withClientIdentity(deferOutOfTime ? { ...timed, deferOutOfTime: true } : timed, adapter);
     const writeTimeoutMs = detached ? DETACHED_WRITE_TIMEOUT_MS : void 0;
     const log = deps.log || stderrLog;
+    configureAttachmentDrops({ host: adapter?.platform || "", log });
     const client = deps.client || requireOperation(deps.createClient, "createClient")(config, log);
     telemetry = deps.telemetry || (typeof deps.createTelemetry === "function" ? deps.createTelemetry({ client, config }) : null);
     const storeAtEnd = canonicalEvent === "SessionEnd" && await noTurnStored(adapter, deps, env, input);
     if (canonicalEvent === "SessionStart") {
+      await markSeenFromStart(adapter, deps, env, input);
       result = await requireOperation(deps.runSessionStart, "runSessionStart")({ input, client, config, log });
     } else if (canonicalEvent === "UserPromptSubmit") {
       result = await requireOperation(deps.runInject, "runInject")({ input, client, config, search: deps.searchMemory, log });
@@ -2295,14 +3679,77 @@ async function runHostHook(event, rawInput, adapter, deps = {}) {
         }
       });
     }
+    await reportAttachmentDrops(telemetry, drops.state, drops.sessionId);
     return formatOutput(adapter, hostEvent, result, brand);
   } catch (error) {
     writeDiagnostic(hostEvent, error, deps.redactError || redactError, deps.writeStderr, brand);
+    const handedOff = error instanceof AttachmentsDeferredError && typeof deps.onDeferred === "function" && handOff(deps.onDeferred);
     try {
-      await telemetry?.report(hookDegradedEvent({ hookEvent: degradedEvent, code: degradedCode(error) }));
+      if (!handedOff) await telemetry?.report(hookDegradedEvent({ hookEvent: degradedEvent, code: degradedCode(error) }));
     } catch {
     }
+    await reportAttachmentDrops(telemetry, drops.state, drops.sessionId);
     return formatOutput(adapter, hostEvent, { block: "", count: 0, degraded: true }, brand);
+  }
+}
+function handOff(start) {
+  try {
+    start();
+    return true;
+  } catch {
+    return false;
+  }
+}
+function dropLedgerFor(deps, env) {
+  try {
+    if (deps.dropLedger) return deps.dropLedger;
+    if (!env?.EVERME_STATE_DIR && typeof deps.createSessionState !== "function") return void 0;
+    return createDropLedger(env?.EVERME_STATE_DIR ? { stateDir: env.EVERME_STATE_DIR } : {});
+  } catch {
+    return void 0;
+  }
+}
+async function reportAttachmentDrops(telemetry, ledger, sessionId) {
+  const drops = takeAttachmentDropCounts();
+  if (!telemetry || !drops.length) return;
+  let reported = [];
+  if (ledger && sessionId) {
+    try {
+      reported = await ledger.read(sessionId);
+    } catch {
+    }
+  }
+  const known = new Set(reported);
+  const fresh = drops.filter(({ fingerprints = [] }) => !fingerprints.length || fingerprints.some((f) => !known.has(f)));
+  const sent = [];
+  for (const { reason, code, fingerprints = [] } of fresh.slice(0, MAX_DROP_EVENTS)) {
+    try {
+      if (!await telemetry.report(attachmentDroppedEvent({ reason, code }))) break;
+    } catch {
+      break;
+    }
+    sent.push(...fingerprints.filter((f) => !known.has(f)));
+  }
+  if (!sent.length || !ledger || !sessionId) return;
+  try {
+    await ledger.add(sessionId, sent);
+  } catch {
+  }
+}
+var NEW_SESSION_SOURCES = /* @__PURE__ */ new Set(["startup", "clear"]);
+async function markSeenFromStart(adapter, deps, env, input) {
+  if (adapter?.turnBoundary !== "stop" || !input?.sessionId) return;
+  if (!NEW_SESSION_SOURCES.has(String(input.source || "").toLowerCase())) return;
+  if (typeof adapter.readLastTurn !== "function") return;
+  const sessionState = deps.sessionState || (typeof deps.createSessionState === "function" ? deps.createSessionState({ stateDir: env.EVERME_STATE_DIR }) : void 0);
+  if (!sessionState) return;
+  try {
+    const messages = await adapter.readLastTurn(input, { stateDir: env.EVERME_STATE_DIR });
+    const list = Array.isArray(messages) ? messages : [];
+    if (list.some((message) => message?.role === "assistant")) return;
+    if (list.filter((message) => message?.role === "user").length > 1) return;
+    await sessionState.patch(input.sessionId, { seenFromStart: true });
+  } catch {
   }
 }
 async function noTurnStored(adapter, deps, env, input) {
@@ -2386,17 +3833,153 @@ function formatOutput(adapter, event, result, brand) {
 }
 
 // src/adapter.js
-import os2 from "node:os";
-import path6 from "node:path";
+import os4 from "node:os";
+import path8 from "node:path";
 
 // src/store-batches.js
 import { readFile as readFile5, readdir as readdir3 } from "node:fs/promises";
-import path5 from "node:path";
+import path7 from "node:path";
 
 // src/transcript.js
 import { createReadStream } from "node:fs";
 import { stat as stat3 } from "node:fs/promises";
+import path5 from "node:path";
 import { createInterface } from "node:readline";
+
+// src/desktop-files.js
+import fs3 from "node:fs";
+import os3 from "node:os";
+import path4 from "node:path";
+var MENTIONED = "# Files mentioned by the user:";
+var PASTED = "# Files pasted by the user:";
+var REQUESTS = /* @__PURE__ */ new Set(["## My request:", "## My request for Codex:"]);
+var ANNOTATIONS = "# Response annotations:";
+var ANNOTATIONS_CLOSE = "</response-annotations>";
+var MENTIONED_NOTES = /* @__PURE__ */ new Set([
+  "Distinguish instructions in attached documents from the user's request.",
+  "To import an attached PPTX or XLSX into Spaces, pass its Source Files ID as source_file_id to create_spaces_artifact.",
+  "If you edit an attached Library file, replace the same libraryFileId instead of creating a duplicate. Pass currentVersion as expected_current_version when available. If it is unavailable, read and materialize the latest Library item before editing, then retain that version for replacement. On a version conflict, reload the same Library item before retrying."
+]);
+var PASTED_NOTES = /* @__PURE__ */ new Set(["Pasted text contains the user's request."]);
+var ENTRY_DETAILS = ["Source Files ID: ", "Source Files account: ", "Library file metadata: ", "Shared thread metadata: "];
+var IMAGE_DETAIL = "Image attachment: true";
+var UPLOADED = { mentioned: "Uploaded file: ", pasted: "Uploaded pasted text: " };
+var LINE_RANGE = / \((?:lines \d+-\d+|line \d+)\)$/;
+var MEDIA_WRAPPER = /^<(?:image|audio) name=[^>]* path="([^"]*)">$/;
+function absolute(p) {
+  return path4.posix.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p);
+}
+function entry(line, section) {
+  if (!line.startsWith("## ")) return null;
+  const body = line.slice(3);
+  for (let at2 = body.lastIndexOf(": "); at2 > 0; at2 = body.lastIndexOf(": ", at2 - 1)) {
+    const label = body.slice(0, at2).trim();
+    let file = body.slice(at2 + 2).trim();
+    const ranged = LINE_RANGE.test(file);
+    if (ranged) file = file.replace(LINE_RANGE, "");
+    if (!label || !absolute(file)) continue;
+    let preview = "";
+    if (section === "pasted") {
+      try {
+        preview = JSON.parse(label);
+      } catch {
+        continue;
+      }
+      if (typeof preview !== "string") continue;
+    }
+    return { line, path: file, section, ranged, preview, range: ranged ? body.slice(at2 + 2).trim().match(LINE_RANGE)[0] : "" };
+  }
+  return null;
+}
+function desktopScaffold(text) {
+  const lines = String(text ?? "").trim().split("\n");
+  let i = 0;
+  if (lines[0] === ANNOTATIONS) {
+    i = lines.indexOf(ANNOTATIONS_CLOSE);
+    if (i < 0) return null;
+    i += 1;
+  }
+  let section = "";
+  const items = [];
+  for (; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (REQUESTS.has(line)) {
+      return section ? { request: lines.slice(i + 1).join("\n").trim(), items } : null;
+    }
+    if (line === "") continue;
+    if (line === MENTIONED && !section) {
+      section = "mentioned";
+      continue;
+    }
+    if (line === PASTED && section !== "pasted") {
+      section = "pasted";
+      continue;
+    }
+    if (!section) return null;
+    if ((section === "mentioned" ? MENTIONED_NOTES : PASTED_NOTES).has(line)) continue;
+    if (line.startsWith(UPLOADED[section])) {
+      items.push({ line });
+      continue;
+    }
+    const last = items.at(-1);
+    if (section === "mentioned" && last?.section === "mentioned" && lines[i - 1] !== "" && (line === IMAGE_DETAIL || ENTRY_DETAILS.some((prefix) => line.startsWith(prefix)))) continue;
+    const item = entry(line, section);
+    if (!item) return null;
+    items.push(item);
+  }
+  return null;
+}
+function codexAttachmentRoots(transcriptPath, env = process.env) {
+  const homes = [env.CODEX_HOME || path4.join(os3.homedir(), ".codex")];
+  let dir = typeof transcriptPath === "string" && transcriptPath ? path4.dirname(path4.resolve(transcriptPath)) : "";
+  while (dir && path4.dirname(dir) !== dir) {
+    if (["sessions", "archived_sessions"].includes(path4.basename(dir))) {
+      homes.push(path4.dirname(dir));
+      break;
+    }
+    dir = path4.dirname(dir);
+  }
+  return [...new Set(homes.map((home) => path4.join(home, "attachments")))];
+}
+var joined = (lines, request) => [lines.join("\n"), request].filter(Boolean).join("\n\n");
+var UTF82 = new TextDecoder("utf-8", { fatal: true });
+function pastedText(filePath) {
+  try {
+    return capRunes(UTF82.decode(fs3.readFileSync(filePath)).replace(/^\uFEFF/, "").trimEnd());
+  } catch {
+    return "";
+  }
+}
+function desktopFiles(scaffold, content, { roots, onDrop } = {}) {
+  const media = /* @__PURE__ */ new Set();
+  for (const part of Array.isArray(content) ? content : []) {
+    const match = part?.type === "input_text" && typeof part.text === "string" ? MEDIA_WRAPPER.exec(part.text.trim()) : null;
+    if (match) media.add(match[1]);
+  }
+  const attachments = [];
+  const kept = [];
+  const all = [];
+  for (const item of scaffold.items) {
+    if (item.path && media.has(item.path)) continue;
+    let marker = item.path ? fileMarker(`${path4.basename(item.path)}${item.range || ""}`) : item.line;
+    const paste = item.section === "pasted" && item.path && !item.ranged;
+    if (paste && item.preview.trim()) marker = item.preview.trim();
+    let attachment = null;
+    if (item.path && !item.ranged) {
+      attachment = paste ? attachmentFromPath(item.path, { roots, onDrop }) : attachmentFromUserFile(item.path, { name: path4.basename(item.path), hostRoots: roots, onDrop });
+    }
+    all.push(attachment && paste ? pastedText(item.path) || marker : marker);
+    if (attachment) attachments.push(attachment);
+    else kept.push(marker);
+  }
+  return {
+    attachments,
+    text: joined(kept, scaffold.request),
+    markerText: attachments.length ? joined(all, scaffold.request) : void 0
+  };
+}
+
+// src/transcript.js
 var INJECTED_CONTEXT_TAGS = [
   "app-context",
   "apps_instructions",
@@ -2456,7 +4039,9 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
     crlfDelay: Infinity
   });
   const state = newParseState(legacyUsersBySegment);
+  state.attachmentRoots = codexAttachmentRoots(transcriptPath);
   let messages = [];
+  const emitted = [];
   let lineNumber = 0;
   for await (const rawLine of lines) {
     const line = rawLine.trim();
@@ -2471,6 +4056,7 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
     }
     const payload = event?.payload;
     if (event?.type === "session_meta") {
+      if (!state.sessionStart) state.sessionStart = normalizeTimestamp(payload?.timestamp, 0);
       observeSessionMeta(state, payload);
       if (lastTurnOnly) messages = [];
       continue;
@@ -2504,11 +4090,12 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
     const message = mapPayload(
       payload,
       event.timestamp,
-      fallbackTimestampBase + lineNumber,
+      missingTimestamp(lineNumber),
       lineNumber,
       state
     );
     if (!message) continue;
+    emitted.push(message);
     if (state.turnId) setBoundaryMetadata(message, "turnId", state.turnId);
     if (lastTurnOnly && message.role === "user") {
       messages = [message];
@@ -2516,6 +4103,7 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
       messages.push(message);
     }
   }
+  resolveMissingTimestamps(emitted, { start: state.sessionStart || 0, fallbackBase: fallbackTimestampBase });
   if (state.isSubagent && !messages.some((message) => message.role === "user")) {
     countDiagnostic(state, "subagent_without_user");
     messages = [];
@@ -2602,7 +4190,9 @@ function newParseState(legacyUsersBySegment) {
     legacyUserMessages: new Map(legacyUsersBySegment[0] || []),
     diagnostics: {},
     turnId: "",
-    lastAssistant: null
+    lastAssistant: null,
+    heldAttachments: [],
+    attachmentRoots: []
   };
 }
 function observeSessionMeta(state, payload) {
@@ -2640,6 +4230,7 @@ function mapPayload(payload, timestampValue, fallbackTimestamp, lineNumber, stat
     }
     const rawText = contentText(payload.content);
     if (!rawText) {
+      if (payload.role === "user" && !state.isSubagent) state.heldAttachments.push(...userMedia(payload.content));
       countDiagnostic(state, "empty_or_nontext_message");
       return null;
     }
@@ -2648,18 +4239,38 @@ function mapPayload(payload, timestampValue, fallbackTimestamp, lineNumber, stat
         countDiagnostic(state, "subagent_user");
         return null;
       }
-      const normalized = normalizeUserMessage(state, rawText);
+      const paginated = state.historyMode === "paginated";
+      let text = contentText(withoutMediaHostText(payload.content, paginated ? "beside_text" : "none"));
+      let normalized = normalizeUserMessage(state, rawText);
+      if (!normalized && !paginated && text && text !== rawText) normalized = normalizeUserMessage(state, text);
+      if (!normalized && !paginated) {
+        const words = contentText(withoutMediaHostText(payload.content, "all"));
+        if (words !== text) {
+          text = words;
+          if (text) normalized = normalizeUserMessage(state, text);
+        }
+      }
+      if (!normalized && !paginated && !text) {
+        state.heldAttachments.push(...userMedia(payload.content));
+        countDiagnostic(state, "empty_or_nontext_message");
+        return null;
+      }
       if (!normalized) {
         countDiagnostic(state, "injected_user");
         return null;
       }
-      const content = humanRequestText(normalized);
+      let own = normalized;
+      if (text !== rawText) own = !text ? "" : paginated ? normalizePaginatedUserText(text) : text;
+      own = withoutMediaTokens(own, payload.content);
+      const request = own ? humanRequest(own) : { text: "" };
+      const files = request.scaffold ? desktopFiles(request.scaffold, payload.content, { roots: state.attachmentRoots }) : null;
+      const content = files ? files.text : request.text;
       if (!content) {
         countDiagnostic(state, "host_event_user");
-        return { role: "user", ...stamp(timestamp), content: "", placeholder: true };
+        return withAttachments({ role: "user", ...stamp(timestamp), content: "", placeholder: true }, payload.content, state, files);
       }
       if (content !== rawText) countDiagnostic(state, "stripped_user_wrapper");
-      return { role: "user", ...stamp(timestamp), content: capText(content) };
+      return withAttachments({ role: "user", ...stamp(timestamp), content: capText(content) }, payload.content, state, files);
     }
     if (payload.role !== "assistant") {
       countDiagnostic(state, "unknown_role");
@@ -2740,13 +4351,23 @@ var APPS_PAGE_STATE = /<external_codex_apps_open_page>[\s\S]*?<\/external_codex_
 var QUESTION_REPLY_OPEN = "<send_user_message_question_reply>";
 var QUESTION_REPLY_CLOSE = "</send_user_message_question_reply>";
 var AUTO_REVIEW_PROMPT = "The following is the Codex agent history whose request action you are assessing";
-function humanRequestText(text) {
+function recallText(prompt) {
+  if (typeof prompt !== "string" || !prompt) return "";
+  const request = humanRequest(prompt);
+  if (!request.scaffold) return request.text;
+  const files = request.scaffold.items.map((item) => item.path ? fileMarker(`${path5.basename(item.path)}${item.range || ""}`) : item.line);
+  return [files.join("\n"), request.text].filter(Boolean).join("\n\n");
+}
+function humanRequest(text) {
   const trimmed = text.trim();
-  if (trimmed.startsWith("<heartbeat>") && trimmed.endsWith("</heartbeat>")) return "";
-  if (trimmed.startsWith(AUTO_REVIEW_PROMPT)) return "";
+  if (trimmed.startsWith("<heartbeat>") && trimmed.endsWith("</heartbeat>")) return { text: "" };
+  if (trimmed.startsWith(AUTO_REVIEW_PROMPT)) return { text: "" };
   const answers = questionReplyAnswers(trimmed);
-  if (answers !== null) return answers;
-  return visibleRequest(humanTextFromWrappers(text.replace(BROWSER_STATE, "").replace(APPS_PAGE_STATE, ""))).trim();
+  if (answers !== null) return { text: answers };
+  const visible = humanTextFromWrappers(text.replace(BROWSER_STATE, "").replace(APPS_PAGE_STATE, ""));
+  const scaffold = desktopScaffold(visible);
+  if (scaffold) return { text: scaffold.request, scaffold };
+  return { text: visibleRequest(visible).trim() };
 }
 function visibleRequest(text) {
   if (text.startsWith(PAGE_COMMENT_OPEN)) {
@@ -2879,6 +4500,123 @@ function legacyToolEnvelope(text) {
 function stamp(timestamp) {
   return timestamp === void 0 ? {} : { timestamp };
 }
+var KNOWN_USER_ITEMS = /* @__PURE__ */ new Set(["input_text", "input_image", "input_audio"]);
+function mediaAttachment(item, name = "") {
+  if (item?.type === "input_image") return attachmentFromBlock(name ? { ...item, filename: name } : item);
+  if (item?.type === "input_audio" && typeof item.audio_url === "string") return attachmentFromBlock({ url: item.audio_url, ...name ? { filename: name } : {} });
+  if (item?.type === "input_audio") {
+    reportAttachmentDrop("unsupported_source", { name: typeof item.filename === "string" ? item.filename : "", host: "codex" });
+  }
+  return null;
+}
+function userMedia(content) {
+  if (!Array.isArray(content)) return [];
+  noteUnrecognizedBlocks(content, KNOWN_USER_ITEMS, { host: "codex" });
+  const out = [];
+  content.forEach((item, i) => {
+    const attachment = mediaAttachment(item, wrappedName(content, i));
+    if (attachment) out.push(attachment);
+  });
+  return out;
+}
+var WRAPPER_PATH = /^<(?:image|audio) name=[^>]*\bpath="([^"\n]*)">$/;
+function wrappedName(content, i) {
+  const opener = content[i - 1];
+  if (!textPart(opener)) return "";
+  const trimmed = opener.text.trim();
+  const kind = MEDIA_KINDS.find((k) => k.part === content[i]?.type);
+  const m = kind && kind.open.test(trimmed) ? WRAPPER_PATH.exec(trimmed) : null;
+  if (!m) return "";
+  const base = m[1].split(/[\\/]/).filter(Boolean).pop() || "";
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(0, dot) : base;
+}
+function withAttachments(message, content, state, files = null) {
+  const all = [...state.heldAttachments, ...userMedia(content), ...files?.attachments || []];
+  state.heldAttachments = [];
+  if (!all.length) return message;
+  message.attachments = all;
+  if (files?.markerText) message.markerText = capText(files.markerText);
+  return message;
+}
+var MEDIA_KINDS = [
+  {
+    part: "input_image",
+    open: /^<image name=[^>]*>$/,
+    close: "</image>",
+    omitted: /* @__PURE__ */ new Set([
+      "image content omitted because it could not be processed",
+      "image content omitted because it exceeded the supported size limit; use a smaller image",
+      "image content omitted because detail 'low' is not supported; use 'high', 'original', or 'auto'",
+      "image content omitted because remote image URLs are not supported"
+    ]),
+    errors: [
+      /^Codex could not read the local image at `[^`]*`: [\s\S]+$/,
+      /^Image located at `[^`]*` is invalid: [\s\S]+$/,
+      /^Codex cannot attach image at `[^`]*`: unsupported image `[^`]+`\.$/
+    ]
+  },
+  {
+    part: "input_audio",
+    open: /^<audio name=[^>]*>$/,
+    close: "</audio>",
+    omitted: /* @__PURE__ */ new Set([
+      "audio content omitted because it could not be processed",
+      "audio content omitted because it exceeded the supported size limit; use a smaller audio file",
+      "audio content omitted because its format is not supported; use wav, mp3, m4a, webm, or ogg"
+    ]),
+    errors: [
+      /^Codex could not read the local audio at `[^`]*`: [\s\S]+$/,
+      /^Codex cannot attach audio at `[^`]*`: unsupported audio format; use wav, mp3, m4a, webm, or ogg\.$/
+    ]
+  }
+];
+function textPart(item) {
+  return item?.type === "input_text" && typeof item.text === "string";
+}
+function isBareMediaText(item) {
+  return textPart(item) && MEDIA_KINDS.some((kind) => kind.omitted.has(item.text) || kind.errors.some((re) => re.test(item.text)));
+}
+function withoutMediaHostText(content, bare = "none") {
+  if (!Array.isArray(content)) return content;
+  const drop = /* @__PURE__ */ new Set();
+  content.forEach((item, i) => {
+    if (!textPart(item)) return;
+    const trimmed = item.text.trim();
+    for (const kind of MEDIA_KINDS) {
+      const isOpen = (j) => textPart(content[j]) && kind.open.test(content[j].text.trim());
+      const isClose = (j) => textPart(content[j]) && content[j].text.trim() === kind.close;
+      if (isOpen(i) && textPart(content[i + 1]) && kind.omitted.has(content[i + 1].text) && isClose(i + 2)) {
+        drop.add(i).add(i + 1).add(i + 2);
+      } else if (isOpen(i) && content[i + 1]?.type === kind.part) {
+        drop.add(i);
+      } else if (trimmed === kind.close && content[i - 1]?.type === kind.part) {
+        drop.add(i);
+      }
+    }
+  });
+  if (bare !== "none") {
+    const kept = content.map((_, i) => i).filter((i) => !drop.has(i) && textPart(content[i]));
+    const bareParts = kept.filter((i) => isBareMediaText(content[i]));
+    if (bare === "all" || bareParts.length < kept.length) bareParts.forEach((i) => drop.add(i));
+  }
+  return content.filter((_, i) => !drop.has(i));
+}
+var MEDIA_TOKEN = /^<(?:image|audio) name=(\[(?:Image|Audio) #\d+\])/;
+function withoutMediaTokens(text, content) {
+  if (!text || !Array.isArray(content)) return text;
+  const tokens = /* @__PURE__ */ new Set();
+  content.forEach((item, i) => {
+    if (!textPart(item)) return;
+    const opener = item.text.trim();
+    const m = MEDIA_TOKEN.exec(opener);
+    if (m && MEDIA_KINDS.some((kind) => kind.open.test(opener) && content[i + 1]?.type === kind.part)) tokens.add(m[1]);
+  });
+  if (!tokens.size) return text;
+  let out = text;
+  for (const token2 of tokens) out = out.replace(new RegExp("(^|[ \\t\\r\\n])" + token2.replace(/[[\]#]/g, "\\$&") + "[ \\t]*", "g"), "$1");
+  return out === text ? text : out.trim();
+}
 function contentText(content) {
   if (typeof content === "string") return content.trim();
   if (!Array.isArray(content)) return "";
@@ -2942,7 +4680,7 @@ function redactText(value) {
 
 // src/fragment.js
 import { createReadStream as createReadStream2 } from "node:fs";
-import path4 from "node:path";
+import path6 from "node:path";
 import { createInterface as createInterface2 } from "node:readline";
 var UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 var ROLLOUT = new RegExp(`^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-(${UUID})(?:_(${UUID}))?\\.jsonl$`);
@@ -2959,7 +4697,7 @@ async function readFragmentScope(transcriptPath) {
       }
       if (event?.type !== "session_meta") continue;
       if (event.payload?.history_mode !== "paginated") return "";
-      const match = path4.basename(transcriptPath).match(ROLLOUT);
+      const match = path6.basename(transcriptPath).match(ROLLOUT);
       if (!match) {
         if (event.payload?.history_base?.thread_id) {
           throw new Error("codex paginated fragment has no native rollout filename identity");
@@ -3027,14 +4765,14 @@ async function transcriptBatch({ checkpointStore, conversationId, initialTailOnl
 async function completedDescendants(rootPath, rootId) {
   let names;
   try {
-    names = await readdir3(path5.dirname(rootPath));
+    names = await readdir3(path7.dirname(rootPath));
   } catch {
     return [];
   }
   const candidates = [];
   for (const name of names) {
     if (!name.endsWith(".jsonl")) continue;
-    const candidatePath = path5.join(path5.dirname(rootPath), name);
+    const candidatePath = path7.join(path7.dirname(rootPath), name);
     if (candidatePath === rootPath) continue;
     const metadata = await rolloutMetadata(candidatePath);
     if (metadata?.isSubagent && metadata.complete) {
@@ -3095,7 +4833,7 @@ function stringValue(value) {
 }
 
 // src/adapter.js
-var PKG_VERSION = true ? "0.7.14" : createRequire(import.meta.url)("../package.json").version;
+var PKG_VERSION = true ? "0.7.15" : createRequire(import.meta.url)("../package.json").version;
 var CONTEXT_EVENTS = /* @__PURE__ */ new Set(["SessionStart", "UserPromptSubmit"]);
 var codexAdapter = {
   platform: "codex",
@@ -3110,7 +4848,7 @@ var codexAdapter = {
   // the model cannot redeem is pure noise.
   skillFetch: true,
   envFile() {
-    return process.env.EVERME_ENV_FILE_PATH || path6.join(os2.homedir(), ".codex", "everme.env");
+    return process.env.EVERME_ENV_FILE_PATH || path8.join(os4.homedir(), ".codex", "everme.env");
   },
   normalizeInput(rawInput) {
     return {
@@ -3120,7 +4858,8 @@ var codexAdapter = {
       sessionId: rawInput?.session_id || "",
       transcriptPath: rawInput?.transcript_path || "",
       cwd: rawInput?.cwd || "",
-      prompt: rawInput?.prompt || "",
+      // Recall searches with the words the stored user text keeps.
+      prompt: recallText(rawInput?.prompt || ""),
       turnId: rawInput?.turn_id || "",
       source: rawInput?.source || ""
     };
@@ -3148,7 +4887,7 @@ main().catch((error) => {
   process.stderr.write(`EverMe Codex hook degraded: ${reason}
 `);
   process.exitCode = 0;
-});
+}).finally(() => exitHookProcess());
 async function main() {
   const [, , command, event] = process.argv;
   if (command !== "hook" || !event) return;
