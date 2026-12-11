@@ -17614,10 +17614,6 @@ async function execOnce(url, init, timeoutMs, requestId = "", { bounded = false 
   });
 }
 
-// ../agent-sdk/src/task-batches.js
-var SOFT_BYTES = 64 * 1024;
-var HARD_BYTES = 280 * 1024;
-
 // ../agent-sdk/src/attachments.js
 import fs from "node:fs";
 
@@ -17789,6 +17785,15 @@ var UTF8 = new TextDecoder("utf-8", { fatal: true });
 var OPEN_CHECKED = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 var UPSTREAM_RETRY_DELAYS_MS = Object.freeze([1e3, 3e3]);
 var UPSTREAM_RETRY_WINDOW_MS = 30 * 60 * 1e3;
+
+// ../agent-sdk/src/written-files.js
+var DOCUMENT_EXTS = /* @__PURE__ */ new Set(["md", "txt", "csv", "html", "htm"]);
+var SCANNED_EXTS = /* @__PURE__ */ new Set([...DOCUMENT_EXTS, "docx", "xlsx", "pptx", "pdf", "png", "jpg", "jpeg", "webp"]);
+var MAX_SCANNED_TURN_AGE_MS = 12 * 60 * 60 * 1e3;
+
+// ../agent-sdk/src/task-batches.js
+var SOFT_BYTES = 64 * 1024;
+var HARD_BYTES = 280 * 1024;
 
 // ../agent-sdk/src/timestamps.js
 var LEDGER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
@@ -18303,7 +18308,7 @@ function formatQueryStats(stats) {
 }
 
 // ../memory-mcp/src/mcp.js
-var PKG_VERSION = true ? "0.7.16" : createRequire(import.meta.url)("../package.json").version;
+var PKG_VERSION = true ? "0.7.17" : createRequire(import.meta.url)("../package.json").version;
 var EVERME_MCP_INSTRUCTIONS = [
   "EverMe is the user's long-term memory across sessions.",
   "",
