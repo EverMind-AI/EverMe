@@ -261,11 +261,11 @@ function describeError(err) {
   if (err instanceof EvermeError) return err.describe();
   return boundedDiagnostic(err?.message || String(err), 240);
 }
-async function requestMeta(client, method, path9, body, opts) {
+async function requestMeta(client, method, path10, body, opts) {
   if (typeof client?.requestWithMeta === "function") {
-    return client.requestWithMeta(method, path9, body, opts);
+    return client.requestWithMeta(method, path10, body, opts);
   }
-  return { result: await client.request(method, path9, body, opts), requestId: "" };
+  return { result: await client.request(method, path10, body, opts), requestId: "" };
 }
 var CONNECT_FAILURES = /* @__PURE__ */ new Set([
   "ECONNREFUSED",
@@ -339,17 +339,17 @@ function createClient(cfg, log = noop) {
     // even when the request times out before any response arrives.
     requestId
   });
-  async function requestWithMeta(method, path9, body, { timeoutMs = TIMEOUT_MS, query } = {}) {
-    return dispatch(method, path9, body == null ? void 0 : JSON.stringify(body), { timeoutMs, query, json: true });
+  async function requestWithMeta(method, path10, body, { timeoutMs = TIMEOUT_MS, query } = {}) {
+    return dispatch(method, path10, body == null ? void 0 : JSON.stringify(body), { timeoutMs, query, json: true });
   }
-  async function requestForm(path9, formData, { timeoutMs = UPLOAD_TIMEOUT_MS } = {}) {
-    const { result } = await dispatch("POST", path9, formData, { timeoutMs, json: false });
+  async function requestForm(path10, formData, { timeoutMs = UPLOAD_TIMEOUT_MS } = {}) {
+    const { result } = await dispatch("POST", path10, formData, { timeoutMs, json: false });
     return result;
   }
-  async function dispatch(method, path9, rawBody, { timeoutMs, query, json }) {
+  async function dispatch(method, path10, rawBody, { timeoutMs, query, json }) {
     const requestId = randomUUID();
     const route = readDeviceRoute(cfg.memoryHome ? { EVERME_MEMORY_HOME: cfg.memoryHome } : process.env);
-    const url = buildUrl(route ? route.baseUrl : cfg.baseUrl, path9, query);
+    const url = buildUrl(route ? route.baseUrl : cfg.baseUrl, path10, query);
     const init = {
       method,
       headers: headers(requestId, { json }),
@@ -371,8 +371,8 @@ function createClient(cfg, log = noop) {
       throw err;
     }
   }
-  async function request(method, path9, body, opts) {
-    const { result } = await requestWithMeta(method, path9, body, opts);
+  async function request(method, path10, body, opts) {
+    const { result } = await requestWithMeta(method, path10, body, opts);
     return result;
   }
   async function rawPost(uploadUrl, body, contentType, { timeoutMs = TIMEOUT_MS } = {}) {
@@ -439,7 +439,7 @@ function createClient(cfg, log = noop) {
     deferOutOfTime: cfg.deferOutOfTime === true
   };
 }
-function buildUrl(base, path9, query) {
+function buildUrl(base, path10, query) {
   const qs = query ? new URLSearchParams() : null;
   if (qs) {
     for (const [k, v] of Object.entries(query)) {
@@ -449,7 +449,7 @@ function buildUrl(base, path9, query) {
     }
   }
   const q = qs?.toString();
-  return q ? `${base}${path9}?${q}` : `${base}${path9}`;
+  return q ? `${base}${path10}?${q}` : `${base}${path10}`;
 }
 async function execWithRetry(url, init, timeoutMs, log, requestId, options) {
   try {
@@ -735,253 +735,9 @@ function extractText(content) {
   return "";
 }
 
-// ../agent-sdk/src/truncate.js
-var MAX_CONTENT_RUNES = 8e3;
-var HEAD_RATIO = 0.7;
-function capRunes(text, max = MAX_CONTENT_RUNES) {
-  const s = typeof text === "string" ? text : String(text ?? "");
-  if (max <= 0) return s;
-  if (s.length <= max) return s;
-  const cps = Array.from(s);
-  if (cps.length <= max) return s;
-  const markerLen = `
-[... trimmed ${cps.length} chars by everme import ...]
-`.length;
-  const budget = Math.max(0, max - markerLen);
-  if (budget < 1) return cps.slice(0, max).join("");
-  const head = Math.floor(budget * HEAD_RATIO);
-  const tail = budget - head;
-  const trimmed = cps.length - head - tail;
-  const marker = `
-[... trimmed ${trimmed} chars by everme import ...]
-`;
-  return cps.slice(0, head).join("") + marker + cps.slice(cps.length - tail).join("");
-}
-
-// ../agent-sdk/src/agent-batches.js
-var TURN_BOUNDARY = 2;
-var TOOL_BOUNDARY = 1;
-function batchAgentMessages(messages, maxMessages, metadata = [], alignTails = false) {
-  const boundaries2 = classifyBoundaries(messages, metadata);
-  const batches = [];
-  for (let start = 0; start < messages.length; ) {
-    const limit = Math.min(start + maxMessages, messages.length);
-    let end = limit === messages.length ? limit : chooseBoundary(boundaries2, start, limit);
-    if (alignTails && start > 0 && messages[start]?.role !== "user") {
-      for (let next = start + 1; next < end; next += 1) {
-        if (messages[next]?.role === "user") {
-          end = next;
-          break;
-        }
-      }
-    }
-    batches.push(messages.slice(start, end));
-    start = end;
-  }
-  return batches;
-}
-function classifyBoundaries(messages, metadata) {
-  const boundaries2 = new Array(messages.length + 1).fill(0);
-  const pending = /* @__PURE__ */ new Map();
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index];
-    for (const call of message.toolCalls || []) {
-      pending.set(call.id, (pending.get(call.id) || 0) + 1);
-    }
-    const matched = matchResult(messages, index, pending);
-    if (pending.size !== 0) continue;
-    if (isTurnEnd(messages, metadata, index)) {
-      boundaries2[index + 1] = TURN_BOUNDARY;
-    } else if (matched) {
-      boundaries2[index + 1] = TOOL_BOUNDARY;
-    }
-  }
-  return boundaries2;
-}
-function matchResult(messages, index, pending) {
-  const message = messages[index];
-  const count = pending.get(message.toolCallId);
-  if (message.role !== "tool" || !count) return false;
-  const next = messages[index + 1];
-  if (next?.role === "tool" && next.toolCallId === message.toolCallId) return false;
-  if (count === 1) pending.delete(message.toolCallId);
-  else pending.set(message.toolCallId, count - 1);
-  return true;
-}
-function isTurnEnd(messages, metadata, index) {
-  const message = messages[index];
-  if (message.role !== "assistant" || message.toolCalls?.length) return false;
-  const current = metadata[index];
-  const next = metadata[index + 1];
-  if (current?.turnComplete === false) return false;
-  return current?.turnComplete === true || messages[index + 1]?.role === "user" || Boolean(current?.turnId && next?.turnId && current.turnId !== next.turnId);
-}
-function chooseBoundary(boundaries2, start, limit) {
-  for (const kind of [TURN_BOUNDARY, TOOL_BOUNDARY]) {
-    for (let end = limit; end > start; end -= 1) {
-      if (boundaries2[end] === kind) return end;
-    }
-  }
-  return limit;
-}
-
-// ../agent-sdk/src/task-batches.js
-var SOFT_BYTES = 64 * 1024;
-var HARD_BYTES = 280 * 1024;
-var MAX_MESSAGES = 500;
-var bytes = (message) => Buffer.byteLength(JSON.stringify(message));
-var totalBytes = (messages) => messages.reduce((sum, message) => sum + bytes(message), 0);
-var isText = (message) => ["user", "assistant"].includes(message.role) && typeof message.content === "string" && message.content !== "" && !message.toolCalls?.length;
-function batchUserTasks(messages, metadata = [], log = {}) {
-  const tasks = userTasks(messages);
-  const prepared = messages.map((message) => ({ ...message }));
-  let trimmed = 0;
-  for (const { start, end } of tasks) {
-    const task = messages.slice(start, end);
-    if (totalBytes(task) <= HARD_BYTES) continue;
-    let candidate;
-    for (const budget of [4096, 3072, 2048]) {
-      candidate = task.map((message) => message.role === "tool" && typeof message.content === "string" ? { ...message, content: trimToolResult(message.content, budget) } : message);
-      if (totalBytes(candidate) <= HARD_BYTES) break;
-    }
-    candidate.forEach((message, index) => {
-      if (message.content !== task[index].content) trimmed++;
-      prepared[start + index] = message;
-    });
-  }
-  if (trimmed) log.info?.(`[everme] task-batching trimmedToolResults=${trimmed} minBytes=2048 maxBytes=4096`);
-  return splitTasks(prepared, metadata, tasks);
-}
-function userTasks(messages) {
-  const tasks = [];
-  for (let start = 0; start < messages.length; ) {
-    let end = start + 1;
-    while (end < messages.length && messages[end].role !== "user") end++;
-    tasks.push({ start, end });
-    start = end;
-  }
-  return tasks;
-}
-function trimToolResult(text, budget) {
-  const raw = Buffer.from(text);
-  if (raw.length <= budget) return text;
-  const marker = (removed) => `
-[... trimmed ${removed} bytes of ${raw.length} ...]
-`;
-  const available = budget - Buffer.byteLength(marker(raw.length));
-  let head = Math.floor(available * 7 / 10);
-  let tail = raw.length - (available - head);
-  while (head > 0 && (raw[head] & 192) === 128) head--;
-  while (tail < raw.length && (raw[tail] & 192) === 128) tail++;
-  return raw.subarray(0, head).toString() + marker(tail - head) + raw.subarray(tail).toString();
-}
-function splitTasks(messages, metadata, tasks) {
-  const sizes = messages.map(bytes);
-  const protectedCuts = /* @__PURE__ */ new Map();
-  for (const task of tasks) {
-    if (messages[task.start].role !== "user" || task.end - task.start > MAX_MESSAGES || sizes.slice(task.start, task.end).reduce((a, b) => a + b, 0) > HARD_BYTES) continue;
-    for (let cut = task.start + 1; cut < task.end; cut++) protectedCuts.set(cut, task);
-  }
-  const { text, pairs } = boundaries(messages, metadata);
-  const batches = [];
-  for (let start = 0; start < messages.length; ) {
-    let hard = limitEnd(sizes, start, HARD_BYTES);
-    if (start > 0 && messages[start].role !== "user") {
-      for (let next = start + 1; next < hard; next++) {
-        if (messages[next].role === "user") {
-          hard = next;
-          break;
-        }
-      }
-    }
-    const preferred = Math.min(limitEnd(sizes, start, SOFT_BYTES), hard);
-    let end = preferred === messages.length ? preferred : chooseText(text, start, preferred, hard);
-    if (!end) {
-      for (let cut = hard; cut > start; cut--) {
-        if (pairs.has(cut)) {
-          end = cut;
-          break;
-        }
-      }
-    }
-    if (!end) end = hard;
-    const task = protectedCuts.get(end);
-    if (task) end = task.end <= hard ? task.end : task.start;
-    batches.push(messages.slice(start, end));
-    start = end;
-  }
-  return batches;
-}
-function limitEnd(sizes, start, budget) {
-  let end = start;
-  let size = 0;
-  while (end < sizes.length && end - start < MAX_MESSAGES) {
-    if (end > start && size + sizes[end] > budget) break;
-    size += sizes[end++];
-  }
-  return end;
-}
-function complete(messages, metadata, index) {
-  if (messages[index].role !== "assistant" || messages[index].toolCalls?.length) return false;
-  if (typeof metadata[index]?.turnComplete === "boolean") return metadata[index].turnComplete;
-  return messages[index + 1]?.role === "user" || Boolean(metadata[index]?.turnId && metadata[index + 1]?.turnId && metadata[index].turnId !== metadata[index + 1].turnId);
-}
-function boundaries(messages, metadata) {
-  const text = /* @__PURE__ */ new Map();
-  const pairs = /* @__PURE__ */ new Set();
-  const pending = /* @__PURE__ */ new Map();
-  messages.forEach((message, index) => {
-    for (const call of message.toolCalls || []) pending.set(call.id, (pending.get(call.id) || 0) + 1);
-    const count = pending.get(message.toolCallId);
-    const matched = message.role === "tool" && count;
-    if (matched) {
-      if (count === 1) pending.delete(message.toolCallId);
-      else pending.set(message.toolCallId, count - 1);
-    }
-    if (pending.size) return;
-    const end = index + 1;
-    if (matched && !(messages[end]?.role === "tool" && messages[end].toolCallId === message.toolCallId)) pairs.add(end);
-    if (!isText(message) || message.role === "assistant" && !complete(messages, metadata, index)) return;
-    if (end === messages.length || messages[end].role === "user") text.set(end, 2);
-    else if (message.role === "assistant" && isText(messages[end])) text.set(end, 1);
-  });
-  return { text, pairs };
-}
-function chooseText(boundaries2, start, preferred, hard) {
-  for (const kind of [2, 1]) {
-    for (let end = preferred; end > start; end--) if (boundaries2.get(end) === kind) return end;
-    for (let end = preferred + 1; end <= hard; end++) if (boundaries2.get(end) === kind) return end;
-  }
-  return 0;
-}
-
-// ../agent-sdk/src/turns.js
-var USER = "user";
-function turnOrdinals(messages) {
-  const out = new Array(messages.length);
-  let ordinal = 0;
-  let seenUser = false;
-  for (let i = 0; i < messages.length; i += 1) {
-    if (messages[i]?.role === USER) {
-      if (seenUser) ordinal += 1;
-      seenUser = true;
-    }
-    out[i] = ordinal;
-  }
-  return out;
-}
-function completedTurns(slices, i, baseTurn) {
-  const slice = slices[i];
-  if (!Array.isArray(slice) || !slice.length) return 0;
-  let n = slice.filter((message) => message?.role === USER).length;
-  if (slice[0]?.role !== USER && (i > 0 || baseTurn > 0)) n += 1;
-  if (i < slices.length - 1) {
-    if (slices[i + 1]?.[0]?.role !== USER) n -= 1;
-  } else if (slice[slice.length - 1]?.role === USER) {
-    n -= 1;
-  }
-  return n < 0 ? 0 : n;
-}
+// ../agent-sdk/src/written-files.js
+import fs2 from "node:fs";
+import nodePath2 from "node:path";
 
 // ../agent-sdk/src/attachments.js
 import { createHash as createHash2 } from "node:crypto";
@@ -1940,10 +1696,10 @@ async function retryingUpstream(client, send, delays) {
     }
   }
 }
-async function uploadOne(client, conversationId, attachment, delays = UPSTREAM_RETRY_DELAYS_MS) {
+async function uploadOne(client, conversationId, attachment, delays = UPSTREAM_RETRY_DELAYS_MS, extra = {}) {
   const sha256 = sha256Of(attachment);
   const name = attachment.name || `attachment-${sha256.slice(0, 12)}`;
-  const fields = { conversationId, sha256, name };
+  const fields = { conversationId, sha256, name, ...extra };
   let info;
   try {
     info = await retryingUpstream(client, () => sendWithin(client, fields, null, TIMEOUT_MS), delays);
@@ -1964,6 +1720,10 @@ async function uploadOne(client, conversationId, attachment, delays = UPSTREAM_R
     ext: info.ext,
     source_info: { size: info.sizeBytes, sha256: info.sha256 }
   };
+}
+async function uploadAgentFile(client, conversationId, attachment, relPath, log = {}) {
+  if (!await supportsAttachments(client, log)) return null;
+  return uploadOne(client, conversationId, attachment, UPSTREAM_RETRY_DELAYS_MS, { origin: "agent_write", path: relPath });
 }
 async function resolveAttachments(client, {
   conversationId,
@@ -2114,6 +1874,332 @@ async function resolveAttachments(client, {
     }
   }
   return out;
+}
+
+// ../agent-sdk/src/written-files.js
+var WRITE_TOOLS = /* @__PURE__ */ new Set(["Write", "Edit", "MultiEdit"]);
+var DOCUMENT_EXTS = /* @__PURE__ */ new Set(["md", "txt", "csv", "html", "htm"]);
+var SCANNED_EXTS = /* @__PURE__ */ new Set([...DOCUMENT_EXTS, "docx", "xlsx", "pptx", "pdf", "png", "jpg", "jpeg", "webp"]);
+var SKIPPED_DIRS = /* @__PURE__ */ new Set(["node_modules", "__pycache__", "venv", "site-packages"]);
+var MAX_WRITTEN_FILES = 10;
+var MAX_SCANNED_ENTRIES = 5e3;
+var MAX_SCAN_DEPTH = 6;
+var MAX_SCANNED_TURN_AGE_MS = 12 * 60 * 60 * 1e3;
+var SCAN_SLACK_MS = 1e3;
+function argsOf(call) {
+  try {
+    return typeof call?.arguments === "string" ? JSON.parse(call.arguments) : call?.arguments;
+  } catch {
+    return null;
+  }
+}
+function toolCalls(messages) {
+  const out = [];
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role !== "assistant" || !Array.isArray(message.toolCalls)) continue;
+    out.push(...message.toolCalls);
+  }
+  return out;
+}
+var extOf = (file) => nodePath2.extname(file).slice(1).toLowerCase();
+function writtenPathsOf(messages) {
+  const out = [];
+  for (const call of toolCalls(messages)) {
+    if (!WRITE_TOOLS.has(call?.name)) continue;
+    const file = typeof argsOf(call)?.file_path === "string" ? argsOf(call).file_path : "";
+    if (file && DOCUMENT_EXTS.has(extOf(file)) && !out.includes(file)) out.push(file);
+  }
+  return out.slice(0, MAX_WRITTEN_FILES);
+}
+function artifactSourcesOf(messages) {
+  const out = [];
+  for (const call of toolCalls(messages)) {
+    if (call?.name !== "Artifact") continue;
+    const args = argsOf(call);
+    const action = typeof args?.action === "string" ? args.action.trim().toLowerCase() : "";
+    const file = typeof args?.file_path === "string" ? args.file_path : "";
+    if (!file || args?.asset === true || action && action !== "publish") continue;
+    if (!out.includes(file)) out.push(file);
+  }
+  return out.slice(0, MAX_WRITTEN_FILES);
+}
+function turnStartOf(messages) {
+  let start = 0;
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role === "user" && Number.isFinite(message.timestamp)) start = Math.max(start, message.timestamp);
+  }
+  return start;
+}
+function changedDocumentsIn(dir, sinceMs, limit = MAX_WRITTEN_FILES) {
+  const out = [];
+  const queue = [[dir, 0]];
+  let seen = 0;
+  while (queue.length && out.length < limit && seen < MAX_SCANNED_ENTRIES) {
+    const [current, depth] = queue.shift();
+    let entries;
+    try {
+      entries = fs2.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry2 of entries) {
+      if (++seen > MAX_SCANNED_ENTRIES || out.length >= limit) break;
+      const full = nodePath2.join(current, entry2.name);
+      if (entry2.isDirectory()) {
+        if (depth < MAX_SCAN_DEPTH && !entry2.name.startsWith(".") && !SKIPPED_DIRS.has(entry2.name)) queue.push([full, depth + 1]);
+        continue;
+      }
+      if (!entry2.isFile() || !SCANNED_EXTS.has(extOf(entry2.name))) continue;
+      try {
+        const st = fs2.statSync(full);
+        if (st.size > 0 && st.size <= MAX_ATTACHMENT_BYTES && st.mtimeMs >= sinceMs - SCAN_SLACK_MS) out.push(full);
+      } catch {
+      }
+    }
+  }
+  return out;
+}
+async function uploadAgentFiles(client, { conversationId, cwd, messages } = {}, log = {}) {
+  if (!conversationId || typeof cwd !== "string" || !cwd) return [];
+  const files = /* @__PURE__ */ new Map();
+  const add = (absolute2, roots, relPath) => {
+    if (files.size < MAX_WRITTEN_FILES && !files.has(absolute2)) files.set(absolute2, { roots, relPath });
+  };
+  const inSession = (absolute2) => nodePath2.relative(cwd, absolute2).split(nodePath2.sep).join("/");
+  for (const file of writtenPathsOf(messages)) {
+    const absolute2 = nodePath2.resolve(cwd, file);
+    add(absolute2, [cwd], inSession(absolute2));
+  }
+  for (const file of artifactSourcesOf(messages)) {
+    const absolute2 = nodePath2.resolve(cwd, file);
+    const relative = inSession(absolute2);
+    const outside = relative === "" || relative === ".." || relative.startsWith("../") || nodePath2.isAbsolute(relative);
+    add(absolute2, outside ? [nodePath2.dirname(absolute2)] : [cwd], outside ? nodePath2.basename(absolute2) : relative);
+  }
+  const since = turnStartOf(messages);
+  if (since > 0 && Date.now() - since <= MAX_SCANNED_TURN_AGE_MS && files.size < MAX_WRITTEN_FILES) {
+    for (const absolute2 of changedDocumentsIn(cwd, since, MAX_WRITTEN_FILES - files.size)) add(absolute2, [cwd], inSession(absolute2));
+  }
+  const items = [];
+  for (const [absolute2, { roots, relPath }] of files) {
+    const attachment = attachmentFromPath(absolute2, { roots });
+    if (!attachment) continue;
+    try {
+      const item = await uploadAgentFile(client, conversationId, attachment, relPath, log);
+      if (!item) return items;
+      items.push(item);
+    } catch (err) {
+      log.warn?.(`[everme] written file not kept name=${JSON.stringify(nodePath2.basename(absolute2))} errno=${err?.code || 0} status=${err?.httpStatus || 0}`);
+      if (err?.name === "NoTimeLeft" || err?.constructor?.name === "NoTimeLeft") return items;
+    }
+  }
+  return items;
+}
+function withAgentFiles(messages, items) {
+  if (!items.length) return messages;
+  const at2 = messages.findLastIndex((message) => message?.role === "assistant");
+  if (at2 < 0) return messages;
+  const reply = messages[at2];
+  const text = typeof reply.content === "string" ? reply.content : "";
+  const before = Array.isArray(reply.content) ? reply.content : text.trim() ? [{ type: "text", text }] : [];
+  const out = [...messages];
+  out[at2] = { ...reply, content: [...before, ...items] };
+  return out;
+}
+
+// ../agent-sdk/src/agent-batches.js
+var TURN_BOUNDARY = 2;
+var TOOL_BOUNDARY = 1;
+function batchAgentMessages(messages, maxMessages, metadata = [], alignTails = false) {
+  const boundaries2 = classifyBoundaries(messages, metadata);
+  const batches = [];
+  for (let start = 0; start < messages.length; ) {
+    const limit = Math.min(start + maxMessages, messages.length);
+    let end = limit === messages.length ? limit : chooseBoundary(boundaries2, start, limit);
+    if (alignTails && start > 0 && messages[start]?.role !== "user") {
+      for (let next = start + 1; next < end; next += 1) {
+        if (messages[next]?.role === "user") {
+          end = next;
+          break;
+        }
+      }
+    }
+    batches.push(messages.slice(start, end));
+    start = end;
+  }
+  return batches;
+}
+function classifyBoundaries(messages, metadata) {
+  const boundaries2 = new Array(messages.length + 1).fill(0);
+  const pending = /* @__PURE__ */ new Map();
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    for (const call of message.toolCalls || []) {
+      pending.set(call.id, (pending.get(call.id) || 0) + 1);
+    }
+    const matched = matchResult(messages, index, pending);
+    if (pending.size !== 0) continue;
+    if (isTurnEnd(messages, metadata, index)) {
+      boundaries2[index + 1] = TURN_BOUNDARY;
+    } else if (matched) {
+      boundaries2[index + 1] = TOOL_BOUNDARY;
+    }
+  }
+  return boundaries2;
+}
+function matchResult(messages, index, pending) {
+  const message = messages[index];
+  const count = pending.get(message.toolCallId);
+  if (message.role !== "tool" || !count) return false;
+  const next = messages[index + 1];
+  if (next?.role === "tool" && next.toolCallId === message.toolCallId) return false;
+  if (count === 1) pending.delete(message.toolCallId);
+  else pending.set(message.toolCallId, count - 1);
+  return true;
+}
+function isTurnEnd(messages, metadata, index) {
+  const message = messages[index];
+  if (message.role !== "assistant" || message.toolCalls?.length) return false;
+  const current = metadata[index];
+  const next = metadata[index + 1];
+  if (current?.turnComplete === false) return false;
+  return current?.turnComplete === true || messages[index + 1]?.role === "user" || Boolean(current?.turnId && next?.turnId && current.turnId !== next.turnId);
+}
+function chooseBoundary(boundaries2, start, limit) {
+  for (const kind of [TURN_BOUNDARY, TOOL_BOUNDARY]) {
+    for (let end = limit; end > start; end -= 1) {
+      if (boundaries2[end] === kind) return end;
+    }
+  }
+  return limit;
+}
+
+// ../agent-sdk/src/task-batches.js
+var SOFT_BYTES = 64 * 1024;
+var HARD_BYTES = 280 * 1024;
+var MAX_MESSAGES = 500;
+var bytes = (message) => Buffer.byteLength(JSON.stringify(message));
+var isText = (message) => ["user", "assistant"].includes(message.role) && typeof message.content === "string" && message.content !== "" && !message.toolCalls?.length;
+function batchUserTasks(messages, metadata = [], _log = {}) {
+  const tasks = userTasks(messages);
+  return splitTasks(messages.map((message) => ({ ...message })), metadata, tasks);
+}
+function userTasks(messages) {
+  const tasks = [];
+  for (let start = 0; start < messages.length; ) {
+    let end = start + 1;
+    while (end < messages.length && messages[end].role !== "user") end++;
+    tasks.push({ start, end });
+    start = end;
+  }
+  return tasks;
+}
+function splitTasks(messages, metadata, tasks) {
+  const sizes = messages.map(bytes);
+  const protectedCuts = /* @__PURE__ */ new Map();
+  for (const task of tasks) {
+    if (messages[task.start].role !== "user" || task.end - task.start > MAX_MESSAGES || sizes.slice(task.start, task.end).reduce((a, b) => a + b, 0) > HARD_BYTES) continue;
+    for (let cut = task.start + 1; cut < task.end; cut++) protectedCuts.set(cut, task);
+  }
+  const { text, pairs } = boundaries(messages, metadata);
+  const batches = [];
+  for (let start = 0; start < messages.length; ) {
+    let hard = limitEnd(sizes, start, HARD_BYTES);
+    if (start > 0 && messages[start].role !== "user") {
+      for (let next = start + 1; next < hard; next++) {
+        if (messages[next].role === "user") {
+          hard = next;
+          break;
+        }
+      }
+    }
+    const preferred = Math.min(limitEnd(sizes, start, SOFT_BYTES), hard);
+    let end = preferred === messages.length ? preferred : chooseText(text, start, preferred, hard);
+    if (!end) {
+      for (let cut = hard; cut > start; cut--) {
+        if (pairs.has(cut)) {
+          end = cut;
+          break;
+        }
+      }
+    }
+    if (!end) end = hard;
+    const task = protectedCuts.get(end);
+    if (task) end = task.end <= hard ? task.end : task.start;
+    batches.push(messages.slice(start, end));
+    start = end;
+  }
+  return batches;
+}
+function limitEnd(sizes, start, budget) {
+  let end = start;
+  let size = 0;
+  while (end < sizes.length && end - start < MAX_MESSAGES) {
+    if (end > start && size + sizes[end] > budget) break;
+    size += sizes[end++];
+  }
+  return end;
+}
+function complete(messages, metadata, index) {
+  if (messages[index].role !== "assistant" || messages[index].toolCalls?.length) return false;
+  if (typeof metadata[index]?.turnComplete === "boolean") return metadata[index].turnComplete;
+  return messages[index + 1]?.role === "user" || Boolean(metadata[index]?.turnId && metadata[index + 1]?.turnId && metadata[index].turnId !== metadata[index + 1].turnId);
+}
+function boundaries(messages, metadata) {
+  const text = /* @__PURE__ */ new Map();
+  const pairs = /* @__PURE__ */ new Set();
+  const pending = /* @__PURE__ */ new Map();
+  messages.forEach((message, index) => {
+    for (const call of message.toolCalls || []) pending.set(call.id, (pending.get(call.id) || 0) + 1);
+    const count = pending.get(message.toolCallId);
+    const matched = message.role === "tool" && count;
+    if (matched) {
+      if (count === 1) pending.delete(message.toolCallId);
+      else pending.set(message.toolCallId, count - 1);
+    }
+    if (pending.size) return;
+    const end = index + 1;
+    if (matched && !(messages[end]?.role === "tool" && messages[end].toolCallId === message.toolCallId)) pairs.add(end);
+    if (!isText(message) || message.role === "assistant" && !complete(messages, metadata, index)) return;
+    if (end === messages.length || messages[end].role === "user") text.set(end, 2);
+    else if (message.role === "assistant" && isText(messages[end])) text.set(end, 1);
+  });
+  return { text, pairs };
+}
+function chooseText(boundaries2, start, preferred, hard) {
+  for (const kind of [2, 1]) {
+    for (let end = preferred; end > start; end--) if (boundaries2.get(end) === kind) return end;
+    for (let end = preferred + 1; end <= hard; end++) if (boundaries2.get(end) === kind) return end;
+  }
+  return 0;
+}
+
+// ../agent-sdk/src/turns.js
+var USER = "user";
+function turnOrdinals(messages) {
+  const out = new Array(messages.length);
+  let ordinal = 0;
+  let seenUser = false;
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i]?.role === USER) {
+      if (seenUser) ordinal += 1;
+      seenUser = true;
+    }
+    out[i] = ordinal;
+  }
+  return out;
+}
+function completedTurns(slices, i, baseTurn) {
+  const slice = slices[i];
+  if (!Array.isArray(slice) || !slice.length) return 0;
+  let n = slice.filter((message) => message?.role === USER).length;
+  if (slice[0]?.role !== USER && (i > 0 || baseTurn > 0)) n += 1;
+  if (i < slices.length - 1) {
+    if (slices[i + 1]?.[0]?.role !== USER) n -= 1;
+  } else if (slice[slice.length - 1]?.role === USER) {
+    n -= 1;
+  }
+  return n < 0 ? 0 : n;
 }
 
 // ../agent-sdk/src/everme-injection.js
@@ -2431,7 +2517,7 @@ function logValue(value, maxChars = LOG_ID_MAX_CHARS) {
   const text = String(value ?? "").replace(/\s+/g, " ").trim();
   return text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
 }
-async function saveAgentMemory(client, { conversationId, messages = [], flush = true, sync = false, channel, turns, baseTurn, turnKey, taskBatching = false, deduplication, syncScope, timestampLedger, timeoutMs, sentOnce = false } = {}, log = { info() {
+async function saveAgentMemory(client, { conversationId, messages = [], flush = true, sync = false, channel, turns, baseTurn, turnKey, taskBatching = false, deduplication, syncScope, timestampLedger, timeoutMs, sentOnce = false, sessionMeta, parentConversationId, parentToolCallId } = {}, log = { info() {
 }, warn() {
 } }) {
   if (!conversationId) {
@@ -2441,6 +2527,17 @@ async function saveAgentMemory(client, { conversationId, messages = [], flush = 
   const flushOnly = flush === true && messages.length === 0;
   messages = dropEvermeMemoryToolPairs(messages);
   messages = await resolveAttachments(client, { conversationId, messages, sentOnce }, log);
+  let agentFiles = [];
+  if (channel === "hook" && sessionMeta?.cwd && !flushOnly) {
+    try {
+      const probe = messages.map((source) => convertAgentMessage(source, Date.now())).filter(Boolean);
+      if (probe.some((message) => message.role === AGENT_MEMORY_ROLES.ASSISTANT)) {
+        agentFiles = await uploadAgentFiles(client, { conversationId, cwd: sessionMeta.cwd, messages: probe }, log);
+      }
+    } catch (error) {
+      log.warn?.(`[everme] written files skipped conversationId=${logValue(conversationId)} error=${boundedDiagnostic(error, LOG_ERROR_MAX_CHARS)}`);
+    }
+  }
   const stamp2 = Date.now();
   let fallbacks;
   try {
@@ -2456,8 +2553,23 @@ async function saveAgentMemory(client, { conversationId, messages = [], flush = 
     log.warn?.(`[everme] agent-memory stage=timestamps result=degraded conversationId=${logValue(conversationId)} error=${boundedDiagnostic(error, LOG_ERROR_MAX_CHARS)}`);
     fallbacks = messages.map((_, i) => stamp2 + i);
   }
-  const entries = messages.map((source, i) => ({ source, message: convertAgentMessage(source, fallbacks[i] ?? stamp2 + i) })).filter(({ message }) => message && (message.content != null || message.toolCalls?.length));
-  const converted = entries.map(({ message }) => message);
+  const entries = [];
+  const reasoning = [];
+  const reasoningSegments = /* @__PURE__ */ new Map();
+  let pending = [];
+  messages.forEach((source, i) => {
+    const fallback = fallbacks[i] ?? stamp2 + i;
+    const message = convertAgentMessage(source, fallback);
+    if (source?.role === AGENT_MEMORY_ROLES.ASSISTANT) {
+      pending.push(...reasoningOf(source, message?.timestamp ?? hostTimestamp(source.timestamp) ?? fallback, reasoningSegments));
+    }
+    if (!message || message.content == null && !message.toolCalls?.length) return;
+    for (const entry2 of pending) reasoning.push({ at: entries.length, entry: entry2 });
+    pending = [];
+    entries.push({ source, message });
+  });
+  for (const entry2 of entries.length ? pending : []) reasoning.push({ at: entries.length - 1, entry: entry2 });
+  const converted = withAgentFiles(entries.map(({ message }) => message), agentFiles);
   if (!converted.length && !flushOnly) {
     log.info?.(`[everme] agent-memory stage=skip reason=no_parseable_messages conversationId=${logValue(conversationId)} inputMessages=${messages.length}`);
     return null;
@@ -2483,11 +2595,13 @@ async function saveAgentMemory(client, { conversationId, messages = [], flush = 
     const isLast = batch === batches - 1;
     const sliceBase = hasBase ? baseTurn + (ordinals[offset] ?? 0) : null;
     const sliceTurns = hasBase ? completedTurns(slices, batch, baseTurn) : null;
+    const sliceReasoning = reasoning.filter(({ at: at2 }) => at2 >= offset && at2 < offset + slice.length).map(({ entry: entry2 }) => entry2);
     offset += slice.length;
     try {
       const { result, requestId } = await requestMeta(client, "POST", "/mem/agent-memory", {
         conversationId,
         messages: slice,
+        ...sliceReasoning.length ? { reasoning: sliceReasoning } : {},
         flush: isLast ? flush : false,
         // Leading batches of a flushing upload must keep the server's
         // synchronous-add guarantee: an async leading batch can still be
@@ -2497,6 +2611,9 @@ async function saveAgentMemory(client, { conversationId, messages = [], flush = 
         ...channel ? { channel } : {},
         ...syncScope ? { syncScope } : {},
         ...deduplication ? { deduplication } : {},
+        ...sessionMeta ? { sessionMeta } : {},
+        ...parentConversationId ? { parentConversationId } : {},
+        ...parentConversationId && parentToolCallId ? { parentToolCallId } : {},
         ...hasBase ? { baseTurn: sliceBase, turns: sliceTurns } : declaredTurns !== null && slice.length ? { turns: isLast ? declaredTurns : 0 } : {}
       }, ...Number.isFinite(timeoutMs) && timeoutMs > 0 ? [{ timeoutMs }] : []);
       res = result;
@@ -2531,7 +2648,7 @@ function convertAgentMessage(msg, fallbackTimestamp) {
   if (!msg || !msg.role) return null;
   const timestamp = hostTimestamp(msg.timestamp) ?? fallbackTimestamp;
   if (msg.role === AGENT_MEMORY_ROLES.USER) {
-    const content = cap(extractText(msg.content).trim());
+    const content = extractText(msg.content).trim();
     if (Array.isArray(msg.contentItems) && msg.contentItems.length) {
       const items = content ? [{ type: "text", text: content }, ...msg.contentItems] : [...msg.contentItems];
       return { role: AGENT_MEMORY_ROLES.USER, timestamp, content: items };
@@ -2545,18 +2662,21 @@ function convertAgentMessage(msg, fallbackTimestamp) {
   if (msg.role === AGENT_MEMORY_ROLES.TOOL || msg.role === AGENT_MEMORY_ROLES.TOOL_RESULT) {
     const toolCallId = msg.toolCallId || msg.tool_call_id;
     if (!toolCallId) return null;
+    const text = extractText(msg.content).trim();
+    const items = Array.isArray(msg.contentItems) && msg.contentItems.length ? msg.contentItems : null;
     return {
       role: AGENT_MEMORY_ROLES.TOOL,
       timestamp,
       toolCallId,
-      content: extractText(msg.content).trim()
+      content: items ? text ? [{ type: "text", text }, ...items] : [...items] : text,
+      ...TOOL_STATUSES.has(msg.status) ? { status: msg.status } : {}
     };
   }
   return null;
 }
 function convertAssistant(msg, timestamp) {
   const textParts = [];
-  const toolCalls = [];
+  const toolCalls2 = [];
   if (typeof msg.content === "string") textParts.push(msg.content);
   for (const block of Array.isArray(msg.content) ? msg.content : []) {
     if (!block || !block.type) continue;
@@ -2566,7 +2686,7 @@ function convertAssistant(msg, timestamp) {
     }
     if (block.type === "toolCall" || block.type === "tool_use") {
       const args = block.arguments ?? block.input ?? {};
-      toolCalls.push({
+      toolCalls2.push({
         id: block.id,
         type: AGENT_MEMORY_TOOL_CALL_TYPES.FUNCTION,
         name: block.name ?? "unknown",
@@ -2578,7 +2698,7 @@ function convertAssistant(msg, timestamp) {
     for (const tc of msg.toolCalls) {
       if (!tc || !tc.id) continue;
       const args = tc.arguments ?? tc.input ?? "{}";
-      toolCalls.push({
+      toolCalls2.push({
         id: tc.id,
         type: tc.type || AGENT_MEMORY_TOOL_CALL_TYPES.FUNCTION,
         name: tc.name ?? tc.function?.name ?? "unknown",
@@ -2586,18 +2706,42 @@ function convertAssistant(msg, timestamp) {
       });
     }
   }
-  const content = cap(textParts.join("\n").trim());
-  if (!content && !toolCalls.length) return null;
+  const content = textParts.join("\n").trim();
+  if (!content && !toolCalls2.length) return null;
   return {
     role: AGENT_MEMORY_ROLES.ASSISTANT,
     timestamp,
     ...content ? { content } : {},
-    ...toolCalls.length ? { toolCalls } : {},
+    ...toolCalls2.length ? { toolCalls: toolCalls2 } : {},
     ...typeof msg.turnComplete === "boolean" ? { turnComplete: msg.turnComplete } : {}
   };
 }
-function cap(text) {
-  return capRunes(text);
+var TOOL_STATUSES = /* @__PURE__ */ new Set(["success", "failed", "error"]);
+function reasoningOf(source, timestamp, segments) {
+  const parts = Array.isArray(source?.reasoning) ? source.reasoning : [];
+  const out = [];
+  for (const part of parts) {
+    const raw = typeof part === "string" ? part : typeof part?.text === "string" ? part.text : "";
+    const text = raw.trim();
+    if (!text) continue;
+    const sourceKey = typeof part?.source === "string" && part.source ? part.source : `at:${timestamp}`;
+    for (const chunk of reasoningChunks(redactError(text))) {
+      const segment = segments.get(sourceKey) ?? 0;
+      segments.set(sourceKey, segment + 1);
+      out.push({ sourceKey, segment, timestamp, text: chunk });
+    }
+  }
+  return out;
+}
+var REASONING_SEGMENT_MAX_CHARS = 2e5;
+function reasoningChunks(text) {
+  if (text.length <= REASONING_SEGMENT_MAX_CHARS) return [text];
+  const points = Array.from(text);
+  const out = [];
+  for (let i = 0; i < points.length; i += REASONING_SEGMENT_MAX_CHARS) {
+    out.push(points.slice(i, i + REASONING_SEGMENT_MAX_CHARS).join(""));
+  }
+  return out;
 }
 
 // ../agent-sdk/src/host-wrappers.js
@@ -2670,16 +2814,75 @@ function alignLegacyCheckpoint(messages, uploadedCount) {
   return { uploadedCount: boundary, moved: files.length };
 }
 
+// ../agent-sdk/src/session-meta.js
+import { readFileSync as readFileSync2, realpathSync, statSync } from "node:fs";
+import os2 from "node:os";
+import path3 from "node:path";
+var MAX_DEPTH = 64;
+function sessionMetaFor(cwd) {
+  if (typeof cwd !== "string" || !cwd.trim()) return null;
+  const meta = { cwd: normalizeSessionCwd(cwd) };
+  const branch = gitBranchOf(cwd);
+  if (branch) meta.gitBranch = branch;
+  const host = hostName();
+  if (host) meta.deviceName = host;
+  return meta;
+}
+function normalizeSessionCwd(cwd) {
+  if (typeof cwd !== "string" || !cwd.trim()) return "";
+  let out = cwd.trim();
+  try {
+    out = realpathSync.native(out);
+  } catch {
+  }
+  while (out.length > 1 && out.endsWith("/")) out = out.slice(0, -1);
+  return out;
+}
+function gitBranchOf(dir) {
+  let current = path3.resolve(dir);
+  for (let depth = 0; depth < MAX_DEPTH; depth += 1) {
+    const dotGit = path3.join(current, ".git");
+    const head = headOf(dotGit);
+    if (head !== null) {
+      const match = /^ref:\s*refs\/heads\/(.+)$/.exec(head.trim());
+      return match ? match[1].trim() : "";
+    }
+    const parent = path3.dirname(current);
+    if (parent === current) return "";
+    current = parent;
+  }
+  return "";
+}
+function headOf(dotGit) {
+  try {
+    const stat4 = statSync(dotGit);
+    if (stat4.isDirectory()) return readFileSync2(path3.join(dotGit, "HEAD"), "utf8");
+    const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync2(dotGit, "utf8"));
+    if (!pointer) return null;
+    const gitdir = path3.resolve(path3.dirname(dotGit), pointer[1].trim());
+    return readFileSync2(path3.join(gitdir, "HEAD"), "utf8");
+  } catch {
+    return null;
+  }
+}
+function hostName() {
+  try {
+    return os2.hostname();
+  } catch {
+    return "";
+  }
+}
+
 // ../agent-sdk/src/hooks/skill-cache.js
 import { mkdir as mkdir3, readFile as readFile3 } from "node:fs/promises";
-import path3 from "node:path";
+import path4 from "node:path";
 var SKILL_FILE_SUFFIX = ".skill.json";
 function defaultStateDir() {
   return process.env.EVERME_STATE_DIR || DEFAULT_STATE_DIR;
 }
 function createSkillContentCache({ stateDir } = {}) {
   const dirOf = () => stateDir || defaultStateDir();
-  const fileFor = (id) => path3.join(dirOf(), `${sanitizeSessionId(id)}${SKILL_FILE_SUFFIX}`);
+  const fileFor = (id) => path4.join(dirOf(), `${sanitizeSessionId(id)}${SKILL_FILE_SUFFIX}`);
   return {
     /**
      * Persist the bodies of `skills`. Callers pass rows that already cleared
@@ -2915,8 +3118,8 @@ function filterEpisodesByScore(memories, minScore) {
 }
 
 // ../agent-sdk/src/hooks/query.js
-import fs2 from "node:fs";
-import os2 from "node:os";
+import fs3 from "node:fs";
+import os3 from "node:os";
 var FOLD_MARKER = "[...]";
 var MAX_PASTE_RUN_CHARS = 400;
 var STRIP_RULES = [
@@ -2956,10 +3159,10 @@ function under(root, p) {
 }
 var MOUNT_ROOT_RE = /^\/(?:Volumes|mnt|media|net|Network|run\/media)\//;
 function localFile(p) {
-  if (LOCAL_ROOT_RE.test(p) || under(os2.homedir(), p) || under(os2.tmpdir(), p)) return true;
+  if (LOCAL_ROOT_RE.test(p) || under(os3.homedir(), p) || under(os3.tmpdir(), p)) return true;
   if (!attachmentFormatFor({ name: p }) || MOUNT_ROOT_RE.test(p)) return false;
   try {
-    return fs2.statSync(p).isFile();
+    return fs3.statSync(p).isFile();
   } catch {
     return false;
   }
@@ -3219,6 +3422,7 @@ async function runStore({
     log.info?.("[everme] store stage=skip reason=missing_session_id");
     return { block: "", count: 0 };
   }
+  const sessionMeta = sessionMetaFor(input?.cwd);
   const perTurn = adapter?.turnBoundary === "stop";
   const previous = perTurn && sessionState ? await sessionState.read(sessionId) : {};
   const pending = previous.pendingTurn ?? null;
@@ -3259,7 +3463,8 @@ async function runStore({
       });
     };
     if (typeof checkpointStore?.withSession === "function" && input?.sessionId) {
-      await checkpointStore.withSession(`${adapter.platform}:${input.sessionId}`, critical);
+      const lockSessionId = await adapter.storeLockSessionId?.(input) ?? input.sessionId;
+      await checkpointStore.withSession(`${adapter.platform}:${lockSessionId}`, critical);
     } else {
       await critical();
     }
@@ -3299,6 +3504,7 @@ async function runStore({
     enqueue: (turn) => saveAgentMemory(client, {
       ...turn,
       channel: "hook",
+      sessionMeta,
       turns: perTurn ? 1 : completedUserTurns(turn.messages),
       taskBatching: adapter.taskBatching === true,
       timestampLedger,
@@ -3357,9 +3563,11 @@ async function runStoreBatches({
     return { block: "", count: 0 };
   }
   const turn = await counter.peek(input.sessionId, turnId);
+  const sessionMeta = sessionMetaFor(input?.cwd);
   const runtime = createHookRuntime({
     enqueue: (batch) => saveAgentMemory(client, {
       ...batch,
+      sessionMeta,
       taskBatching: adapter.taskBatching === true,
       timestampLedger,
       timeoutMs: writeTimeoutMs
@@ -3460,10 +3668,12 @@ async function runBoundaryFlush({
     log.info?.("[everme] boundary-flush stage=skip reason=missing_session_id");
     return { block: "", count: 0 };
   }
+  const sessionMeta = sessionMetaFor(input?.cwd);
   const runtime = createHookRuntime({
     enqueue: (turn) => saveAgentMemory(client, {
       ...turn,
       channel: "hook",
+      sessionMeta,
       ...Number.isInteger(turn.turns) ? {} : { turns: completedUserTurns(turn.messages) },
       taskBatching: adapter.taskBatching === true,
       timestampLedger,
@@ -3833,23 +4043,22 @@ function formatOutput(adapter, event, result, brand) {
 }
 
 // src/adapter.js
-import os4 from "node:os";
-import path8 from "node:path";
+import os5 from "node:os";
+import path9 from "node:path";
 
 // src/store-batches.js
 import { readFile as readFile5, readdir as readdir3 } from "node:fs/promises";
-import path7 from "node:path";
+import path8 from "node:path";
 
 // src/transcript.js
 import { createReadStream } from "node:fs";
 import { stat as stat3 } from "node:fs/promises";
-import path5 from "node:path";
+import path6 from "node:path";
 import { createInterface } from "node:readline";
 
 // src/desktop-files.js
-import fs3 from "node:fs";
-import os3 from "node:os";
-import path4 from "node:path";
+import os4 from "node:os";
+import path5 from "node:path";
 var MENTIONED = "# Files mentioned by the user:";
 var PASTED = "# Files pasted by the user:";
 var REQUESTS = /* @__PURE__ */ new Set(["## My request:", "## My request for Codex:"]);
@@ -3867,7 +4076,7 @@ var UPLOADED = { mentioned: "Uploaded file: ", pasted: "Uploaded pasted text: " 
 var LINE_RANGE = / \((?:lines \d+-\d+|line \d+)\)$/;
 var MEDIA_WRAPPER = /^<(?:image|audio) name=[^>]* path="([^"]*)">$/;
 function absolute(p) {
-  return path4.posix.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p);
+  return path5.posix.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p);
 }
 function entry(line, section) {
   if (!line.startsWith("## ")) return null;
@@ -3930,22 +4139,22 @@ function desktopScaffold(text) {
   return null;
 }
 function codexAttachmentRoots(transcriptPath, env = process.env) {
-  const homes = [env.CODEX_HOME || path4.join(os3.homedir(), ".codex")];
-  let dir = typeof transcriptPath === "string" && transcriptPath ? path4.dirname(path4.resolve(transcriptPath)) : "";
-  while (dir && path4.dirname(dir) !== dir) {
-    if (["sessions", "archived_sessions"].includes(path4.basename(dir))) {
-      homes.push(path4.dirname(dir));
+  const homes = [env.CODEX_HOME || path5.join(os4.homedir(), ".codex")];
+  let dir = typeof transcriptPath === "string" && transcriptPath ? path5.dirname(path5.resolve(transcriptPath)) : "";
+  while (dir && path5.dirname(dir) !== dir) {
+    if (["sessions", "archived_sessions"].includes(path5.basename(dir))) {
+      homes.push(path5.dirname(dir));
       break;
     }
-    dir = path4.dirname(dir);
+    dir = path5.dirname(dir);
   }
-  return [...new Set(homes.map((home) => path4.join(home, "attachments")))];
+  return [...new Set(homes.map((home) => path5.join(home, "attachments")))];
 }
 var joined = (lines, request) => [lines.join("\n"), request].filter(Boolean).join("\n\n");
 var UTF82 = new TextDecoder("utf-8", { fatal: true });
-function pastedText(filePath) {
+function pastedText(attachment) {
   try {
-    return capRunes(UTF82.decode(fs3.readFileSync(filePath)).replace(/^\uFEFF/, "").trimEnd());
+    return UTF82.decode(Buffer.from(attachment.base64, "base64")).replace(/^\uFEFF/, "").trimEnd();
   } catch {
     return "";
   }
@@ -3961,14 +4170,14 @@ function desktopFiles(scaffold, content, { roots, onDrop } = {}) {
   const all = [];
   for (const item of scaffold.items) {
     if (item.path && media.has(item.path)) continue;
-    let marker = item.path ? fileMarker(`${path4.basename(item.path)}${item.range || ""}`) : item.line;
+    let marker = item.path ? fileMarker(`${path5.basename(item.path)}${item.range || ""}`) : item.line;
     const paste = item.section === "pasted" && item.path && !item.ranged;
     if (paste && item.preview.trim()) marker = item.preview.trim();
     let attachment = null;
     if (item.path && !item.ranged) {
-      attachment = paste ? attachmentFromPath(item.path, { roots, onDrop }) : attachmentFromUserFile(item.path, { name: path4.basename(item.path), hostRoots: roots, onDrop });
+      attachment = paste ? attachmentFromPath(item.path, { roots, onDrop }) : attachmentFromUserFile(item.path, { name: path5.basename(item.path), hostRoots: roots, onDrop });
     }
-    all.push(attachment && paste ? pastedText(item.path) || marker : marker);
+    all.push(attachment && paste ? pastedText(attachment) || marker : marker);
     if (attachment) attachments.push(attachment);
     else kept.push(marker);
   }
@@ -4087,6 +4296,7 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
       if (!["compacted"].includes(event?.type)) countDiagnostic(state, "unknown_event");
       continue;
     }
+    if (state.isSubagent && !Number.isFinite(event.ordinal)) state.missingOrdinal = true;
     const message = mapPayload(
       payload,
       event.timestamp,
@@ -4095,6 +4305,11 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
       state
     );
     if (!message) continue;
+    if (message.role === "user") state.reasoning = [];
+    if (message.role === "assistant" && state.reasoning.length) {
+      message.reasoning = state.reasoning;
+      state.reasoning = [];
+    }
     emitted.push(message);
     if (state.turnId) setBoundaryMetadata(message, "turnId", state.turnId);
     if (lastTurnOnly && message.role === "user") {
@@ -4104,7 +4319,7 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
     }
   }
   resolveMissingTimestamps(emitted, { start: state.sessionStart || 0, fallbackBase: fallbackTimestampBase });
-  if (state.isSubagent && !messages.some((message) => message.role === "user")) {
+  if (state.isSubagent && (!state.hasSubagentHistoryStart || state.missingOrdinal)) {
     countDiagnostic(state, "subagent_without_user");
     messages = [];
   }
@@ -4114,6 +4329,36 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
     diagnostic(`[everme] codex parse lines=${lineNumber} messages=${messages.length} ${counts}`.slice(0, 1024));
   }
   return messages;
+}
+function reasoningParts(payload, lineNumber) {
+  const source = `line:${lineNumber}`;
+  const texts = (items, type) => (Array.isArray(items) ? items : []).filter((part) => part?.type === type && typeof part.text === "string" && part.text.trim()).map((part) => part.text.trim());
+  const parts = [
+    ...texts(payload.summary, "summary_text").map((text) => ({ text: redactText(text), format: "summary", source })),
+    ...texts(payload.content, "reasoning_text").map((text) => ({ text: redactText(text), format: "plain", source }))
+  ];
+  if (!parts.length && typeof payload.encrypted_content === "string" && payload.encrypted_content) {
+    parts.push({ text: "", format: "encrypted", source });
+  }
+  return parts;
+}
+function toolStatusOf(output) {
+  if (typeof output !== "string") return void 0;
+  let code;
+  const text = output.trim();
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Number.isInteger(parsed?.metadata?.exit_code)) code = parsed.metadata.exit_code;
+    } catch {
+    }
+  }
+  if (code === void 0) {
+    const match = /^(?:Process exited with code|Exit code:) (-?\d+)\s*$/m.exec(text);
+    if (match) code = Number(match[1]);
+  }
+  if (code === void 0) return void 0;
+  return code === 0 ? "success" : "failed";
 }
 function countDiagnostic(state, reason) {
   state.diagnostics[reason] = (state.diagnostics[reason] || 0) + 1;
@@ -4192,7 +4437,9 @@ function newParseState(legacyUsersBySegment) {
     turnId: "",
     lastAssistant: null,
     heldAttachments: [],
-    attachmentRoots: []
+    attachmentRoots: [],
+    reasoning: [],
+    missingOrdinal: false
   };
 }
 function observeSessionMeta(state, payload) {
@@ -4236,6 +4483,7 @@ function mapPayload(payload, timestampValue, fallbackTimestamp, lineNumber, stat
     }
     if (payload.role === "user") {
       if (state.isSubagent) {
+        if (state.hasSubagentHistoryStart) return { role: "user", ...stamp(timestamp), content: capText(rawText) };
         countDiagnostic(state, "subagent_user");
         return null;
       }
@@ -4316,11 +4564,13 @@ function mapPayload(payload, timestampValue, fallbackTimestamp, lineNumber, stat
       return null;
     }
     if (!Object.hasOwn(payload, "output")) countDiagnostic(state, "missing_output_field");
+    const status = toolStatusOf(payload.output);
     return {
       role: "tool",
       ...stamp(timestamp),
       toolCallId,
-      content: redactText(outputText(payload.output))
+      content: redactText(outputText(payload.output)),
+      ...status ? { status } : {}
     };
   }
   if (payload.type === "web_search_call") {
@@ -4336,6 +4586,7 @@ function mapPayload(payload, timestampValue, fallbackTimestamp, lineNumber, stat
     return null;
   }
   if (payload.type === "reasoning") {
+    state.reasoning.push(...reasoningParts(payload, lineNumber));
     countDiagnostic(state, "internal_reasoning");
     return null;
   }
@@ -4355,7 +4606,7 @@ function recallText(prompt) {
   if (typeof prompt !== "string" || !prompt) return "";
   const request = humanRequest(prompt);
   if (!request.scaffold) return request.text;
-  const files = request.scaffold.items.map((item) => item.path ? fileMarker(`${path5.basename(item.path)}${item.range || ""}`) : item.line);
+  const files = request.scaffold.items.map((item) => item.path ? fileMarker(`${path6.basename(item.path)}${item.range || ""}`) : item.line);
   return [files.join("\n"), request.text].filter(Boolean).join("\n\n");
 }
 function humanRequest(text) {
@@ -4672,7 +4923,7 @@ async function transcriptFallbackTimestampBase(transcriptPath) {
   }
 }
 function capText(value) {
-  return capRunes(redactText(String(value || "").trim()));
+  return redactText(String(value || "").trim());
 }
 function redactText(value) {
   return String(value || "").replace(/sk-[A-Za-z0-9_-]{16,}/g, "[redacted]").replace(/evt_[A-Za-z0-9_-]{8,}/g, "[redacted]").replace(/emk_[A-Za-z0-9_-]{8,}/g, "[redacted]").replace(/ghp_[A-Za-z0-9]{20,}/g, "[redacted]").replace(/AKIA[0-9A-Z]{16}/g, "[redacted]").replace(/bearer\s+[A-Za-z0-9._=-]{10,}/gi, "[redacted]").replace(/X-Amz-Signature=[A-Za-z0-9%]+/g, "[redacted]").replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[redacted]");
@@ -4680,7 +4931,7 @@ function redactText(value) {
 
 // src/fragment.js
 import { createReadStream as createReadStream2 } from "node:fs";
-import path6 from "node:path";
+import path7 from "node:path";
 import { createInterface as createInterface2 } from "node:readline";
 var UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 var ROLLOUT = new RegExp(`^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-(${UUID})(?:_(${UUID}))?\\.jsonl$`);
@@ -4697,7 +4948,7 @@ async function readFragmentScope(transcriptPath) {
       }
       if (event?.type !== "session_meta") continue;
       if (event.payload?.history_mode !== "paginated") return "";
-      const match = path6.basename(transcriptPath).match(ROLLOUT);
+      const match = path7.basename(transcriptPath).match(ROLLOUT);
       if (!match) {
         if (event.payload?.history_base?.thread_id) {
           throw new Error("codex paginated fragment has no native rollout filename identity");
@@ -4714,9 +4965,25 @@ async function readFragmentScope(transcriptPath) {
 }
 
 // src/store-batches.js
+async function codexStoreLockSessionId(input) {
+  const metadata = await rolloutMetadata(input.transcriptPath, { metadataOnly: true });
+  if (!metadata?.isSubagent || !metadata.parentId) return input.sessionId;
+  const lineage = await subagentLineage(input, metadata);
+  return lineage?.[0].id ?? input.sessionId;
+}
 async function readCodexStoreBatches(input, { checkpointStore, resumeFromStart = false, diagnostic = () => {
 } } = {}) {
   if (!input?.sessionId || !input?.transcriptPath) return [];
+  const metadata = await rolloutMetadata(input.transcriptPath);
+  if (metadata?.isSubagent) {
+    if (!metadata.complete || !metadata.parentId) return [];
+    const lineage = await subagentLineage(input, metadata);
+    if (!lineage) return [];
+    const parent = lineage.at(-2);
+    const parentConversationId = lineage.slice(0, -1).map(({ id }) => id).join("__");
+    const batch = await subagentBatch(lineage.at(-1), parentConversationId, parent.path, checkpointStore, diagnostic);
+    return batch ? [batch] : [];
+  }
   const batches = [];
   const root = await transcriptBatch({
     checkpointStore,
@@ -4728,20 +4995,45 @@ async function readCodexStoreBatches(input, { checkpointStore, resumeFromStart =
     transcriptPath: input.transcriptPath
   });
   if (root) batches.push(root);
+  const conversations = /* @__PURE__ */ new Map([[input.sessionId, input.sessionId]]);
+  const paths = /* @__PURE__ */ new Map([[input.sessionId, input.transcriptPath]]);
   for (const child of await completedDescendants(input.transcriptPath, input.sessionId)) {
-    const batch = await transcriptBatch({
-      checkpointStore,
-      diagnostic,
-      conversationId: child.id,
-      initialTailOnly: false,
-      transcriptPath: child.path
-    });
+    const parentConversationId = conversations.get(child.parentId);
+    const conversationId = `${parentConversationId}__${child.id}`;
+    conversations.set(child.id, conversationId);
+    paths.set(child.id, child.path);
+    const batch = await subagentBatch(child, parentConversationId, paths.get(child.parentId), checkpointStore, diagnostic);
     if (batch) batches.push(batch);
   }
   return batches;
 }
-async function transcriptBatch({ checkpointStore, conversationId, initialTailOnly, transcriptPath, diagnostic }) {
-  const canonical = await readCanonicalTranscript(transcriptPath, { diagnostic });
+async function subagentBatch(child, parentConversationId, parentPath, checkpointStore, diagnostic) {
+  const dispatch = parentPath ? await dispatchOf(parentPath, child.id) : {};
+  const batch = await transcriptBatch({
+    checkpointStore,
+    diagnostic,
+    conversationId: `${parentConversationId}__${child.id}`,
+    initialTailOnly: false,
+    transcriptPath: child.path,
+    dispatch
+  });
+  return batch && {
+    ...batch,
+    parentConversationId,
+    ...dispatch.toolCallId ? { parentToolCallId: dispatch.toolCallId } : {}
+  };
+}
+async function transcriptBatch({ checkpointStore, conversationId, initialTailOnly, transcriptPath, diagnostic, dispatch }) {
+  let canonical = await readCanonicalTranscript(transcriptPath, { diagnostic });
+  if (dispatch) {
+    if (!canonical.some((message) => message.role === "user") && dispatch.task) {
+      canonical = [{ role: "user", ...Number.isFinite(dispatch.timestamp) ? { timestamp: dispatch.timestamp } : {}, content: dispatch.task }, ...canonical];
+    }
+    if (!canonical.some((message) => message.role === "user")) {
+      diagnostic("[everme] codex parse subagent_without_user=1");
+      return null;
+    }
+  }
   if (!canonical.length) return null;
   const syncScope = await readFragmentScope(transcriptPath);
   const stateId = syncScope ? `codex:${conversationId}:${syncScope}` : `codex:${conversationId}`;
@@ -4762,23 +5054,39 @@ async function transcriptBatch({ checkpointStore, conversationId, initialTailOnl
     checkpoint: { stateId, uploadedCount: canonical.length }
   };
 }
-async function completedDescendants(rootPath, rootId) {
+async function siblingRollouts(transcriptPath, options) {
   let names;
   try {
-    names = await readdir3(path7.dirname(rootPath));
+    names = await readdir3(path8.dirname(transcriptPath));
   } catch {
     return [];
   }
-  const candidates = [];
+  const rollouts = [];
   for (const name of names) {
     if (!name.endsWith(".jsonl")) continue;
-    const candidatePath = path7.join(path7.dirname(rootPath), name);
-    if (candidatePath === rootPath) continue;
-    const metadata = await rolloutMetadata(candidatePath);
-    if (metadata?.isSubagent && metadata.complete) {
-      candidates.push({ ...metadata, path: candidatePath });
-    }
+    const candidatePath = path8.join(path8.dirname(transcriptPath), name);
+    if (candidatePath === transcriptPath) continue;
+    const metadata = await rolloutMetadata(candidatePath, options);
+    if (metadata?.id) rollouts.push({ ...metadata, path: candidatePath });
   }
+  return rollouts;
+}
+async function subagentLineage(input, metadata) {
+  const siblings = await siblingRollouts(input.transcriptPath, { metadataOnly: true });
+  let child = { ...metadata, id: metadata.id || input.sessionId, path: input.transcriptPath };
+  const lineage = [child];
+  const seen = /* @__PURE__ */ new Set([child.id]);
+  while (child.parentId) {
+    const parentId = child.parentId;
+    if (seen.has(parentId)) return null;
+    seen.add(parentId);
+    child = siblings.find(({ id }) => id === parentId) ?? { id: parentId };
+    lineage.unshift(child);
+  }
+  return lineage;
+}
+async function completedDescendants(rootPath, rootId) {
+  const candidates = (await siblingRollouts(rootPath)).filter((rollout) => rollout.isSubagent && rollout.complete);
   const descendants = [];
   const parents = /* @__PURE__ */ new Set([rootId]);
   let changed = true;
@@ -4794,7 +5102,8 @@ async function completedDescendants(rootPath, rootId) {
   }
   return descendants;
 }
-async function rolloutMetadata(transcriptPath) {
+async function rolloutMetadata(transcriptPath, { metadataOnly = false } = {}) {
+  if (!transcriptPath) return null;
   let raw;
   try {
     raw = await readFile5(transcriptPath, "utf8");
@@ -4814,26 +5123,74 @@ async function rolloutMetadata(transcriptPath) {
     if (!metadata && event?.type === "session_meta") {
       const payload = event.payload || {};
       const id = stringValue(payload.id || payload.session_id);
-      const parentId = stringValue(payload.parent_thread_id || payload.forked_from_id);
+      const isSubagent = sessionMetaIsSubagent(payload);
+      const parentId = isSubagent ? stringValue(payload.parent_thread_id || payload.forked_from_id) : "";
       metadata = {
         id,
         parentId,
-        isSubagent: payload.thread_source === "subagent" || Boolean(parentId)
+        isSubagent
       };
+      if (metadataOnly || !isSubagent || complete2) break;
     }
     if (event?.type === "event_msg" && event?.payload?.type === "task_complete" || event?.type === "task_complete") {
       complete2 = true;
+      if (metadata) break;
     }
   }
-  if (!metadata?.id || !metadata.parentId) return null;
-  return { ...metadata, complete: complete2 };
+  return metadata ? { ...metadata, complete: complete2 } : null;
+}
+async function dispatchOf(parentPath, childId) {
+  let raw;
+  try {
+    raw = await readFile5(parentPath, "utf8");
+  } catch {
+    return {};
+  }
+  const calls = /* @__PURE__ */ new Map();
+  let toolCallId = "";
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const payload = event?.payload;
+    if (event?.type !== "response_item" || !payload) continue;
+    const callId = stringValue(payload.call_id);
+    if (!callId) continue;
+    if (payload.type === "function_call") calls.set(callId, { arguments: payload.arguments, timestamp: Date.parse(event.timestamp) });
+    if (!toolCallId && payload.type === "function_call_output" && outputNames(payload.output, childId)) toolCallId = callId;
+  }
+  const call = calls.get(toolCallId);
+  return { toolCallId, task: taskOf(call?.arguments), timestamp: call?.timestamp };
+}
+function outputNames(output, childId) {
+  const text = typeof output === "string" ? output : JSON.stringify(output ?? "");
+  return Boolean(childId) && text.includes(childId);
+}
+function taskOf(args) {
+  let parsed = args;
+  if (typeof args === "string") {
+    try {
+      parsed = JSON.parse(args);
+    } catch {
+      return "";
+    }
+  }
+  for (const key of ["message", "prompt", "task", "input"]) {
+    if (typeof parsed?.[key] === "string" && parsed[key].trim()) return parsed[key].trim();
+  }
+  const items = Array.isArray(parsed?.items) ? parsed.items : [];
+  return items.map((item) => typeof item?.text === "string" ? item.text.trim() : "").filter(Boolean).join("\n\n");
 }
 function stringValue(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
 // src/adapter.js
-var PKG_VERSION = true ? "0.7.16" : createRequire(import.meta.url)("../package.json").version;
+var PKG_VERSION = true ? "0.7.17" : createRequire(import.meta.url)("../package.json").version;
 var CONTEXT_EVENTS = /* @__PURE__ */ new Set(["SessionStart", "UserPromptSubmit"]);
 var codexAdapter = {
   platform: "codex",
@@ -4848,7 +5205,7 @@ var codexAdapter = {
   // the model cannot redeem is pure noise.
   skillFetch: true,
   envFile() {
-    return process.env.EVERME_ENV_FILE_PATH || path8.join(os4.homedir(), ".codex", "everme.env");
+    return process.env.EVERME_ENV_FILE_PATH || path9.join(os5.homedir(), ".codex", "everme.env");
   },
   normalizeInput(rawInput) {
     return {
@@ -4870,6 +5227,8 @@ var codexAdapter = {
   readStoreBatches(input, options) {
     return readCodexStoreBatches(input, { ...options, diagnostic: (line) => console.error(line) });
   },
+  // A parent's Stop and a completed child's Stop share the child's checkpoint.
+  storeLockSessionId: codexStoreLockSessionId,
   formatOutput(event, { block = "" } = {}) {
     if (!CONTEXT_EVENTS.has(event) || !block) return {};
     return {
