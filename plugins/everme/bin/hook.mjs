@@ -261,11 +261,11 @@ function describeError(err) {
   if (err instanceof EvermeError) return err.describe();
   return boundedDiagnostic(err?.message || String(err), 240);
 }
-async function requestMeta(client, method, path10, body, opts) {
+async function requestMeta(client, method, path11, body, opts) {
   if (typeof client?.requestWithMeta === "function") {
-    return client.requestWithMeta(method, path10, body, opts);
+    return client.requestWithMeta(method, path11, body, opts);
   }
-  return { result: await client.request(method, path10, body, opts), requestId: "" };
+  return { result: await client.request(method, path11, body, opts), requestId: "" };
 }
 var CONNECT_FAILURES = /* @__PURE__ */ new Set([
   "ECONNREFUSED",
@@ -339,17 +339,17 @@ function createClient(cfg, log = noop) {
     // even when the request times out before any response arrives.
     requestId
   });
-  async function requestWithMeta(method, path10, body, { timeoutMs = TIMEOUT_MS, query } = {}) {
-    return dispatch(method, path10, body == null ? void 0 : JSON.stringify(body), { timeoutMs, query, json: true });
+  async function requestWithMeta(method, path11, body, { timeoutMs = TIMEOUT_MS, query } = {}) {
+    return dispatch(method, path11, body == null ? void 0 : JSON.stringify(body), { timeoutMs, query, json: true });
   }
-  async function requestForm(path10, formData, { timeoutMs = UPLOAD_TIMEOUT_MS } = {}) {
-    const { result } = await dispatch("POST", path10, formData, { timeoutMs, json: false });
+  async function requestForm(path11, formData, { timeoutMs = UPLOAD_TIMEOUT_MS } = {}) {
+    const { result } = await dispatch("POST", path11, formData, { timeoutMs, json: false });
     return result;
   }
-  async function dispatch(method, path10, rawBody, { timeoutMs, query, json }) {
+  async function dispatch(method, path11, rawBody, { timeoutMs, query, json }) {
     const requestId = randomUUID();
     const route = readDeviceRoute(cfg.memoryHome ? { EVERME_MEMORY_HOME: cfg.memoryHome } : process.env);
-    const url = buildUrl(route ? route.baseUrl : cfg.baseUrl, path10, query);
+    const url = buildUrl(route ? route.baseUrl : cfg.baseUrl, path11, query);
     const init = {
       method,
       headers: headers(requestId, { json }),
@@ -371,8 +371,8 @@ function createClient(cfg, log = noop) {
       throw err;
     }
   }
-  async function request(method, path10, body, opts) {
-    const { result } = await requestWithMeta(method, path10, body, opts);
+  async function request(method, path11, body, opts) {
+    const { result } = await requestWithMeta(method, path11, body, opts);
     return result;
   }
   async function rawPost(uploadUrl, body, contentType, { timeoutMs = TIMEOUT_MS } = {}) {
@@ -439,7 +439,7 @@ function createClient(cfg, log = noop) {
     deferOutOfTime: cfg.deferOutOfTime === true
   };
 }
-function buildUrl(base, path10, query) {
+function buildUrl(base, path11, query) {
   const qs = query ? new URLSearchParams() : null;
   if (qs) {
     for (const [k, v] of Object.entries(query)) {
@@ -449,7 +449,7 @@ function buildUrl(base, path10, query) {
     }
   }
   const q = qs?.toString();
-  return q ? `${base}${path10}?${q}` : `${base}${path10}`;
+  return q ? `${base}${path11}?${q}` : `${base}${path11}`;
 }
 async function execWithRetry(url, init, timeoutMs, log, requestId, options) {
   try {
@@ -4042,23 +4042,68 @@ function formatOutput(adapter, event, result, brand) {
   return out;
 }
 
+// ../agent-sdk/src/hooks/migration-prefix.js
+import { createHash as createHash4 } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, readFile as readFile5 } from "node:fs/promises";
+import path5 from "node:path";
+var MIGRATED_ID = /^(?:(?:session_)?eca15700-[0-9a-f]{4}-[48][0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}|ses_eca15700[0-9a-fA-F]{18})$/;
+var MIGRATED_FILE = /(?:^|[-_])eca15700-[0-9a-f]{4}-[48][0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}\.jsonl$/;
+var MIGRATED_KIMI_WIRE = /(?:^|[/\\])session_eca15700-[0-9a-f]{4}-[48][0-9a-f]{3}-a[0-9a-f]{3}-[0-9a-f]{12}[/\\]agents[/\\]main[/\\]wire\.jsonl$/;
+function isMigratedTranscript(filename) {
+  return typeof filename === "string" && (MIGRATED_FILE.test(path5.basename(filename)) || MIGRATED_KIMI_WIRE.test(filename));
+}
+function isReservedMigrationId(sessionId) {
+  return typeof sessionId === "string" && MIGRATED_ID.test(sessionId.trim());
+}
+async function migrationPrefixLines(filename, sessionID = "") {
+  if (!isMigratedTranscript(filename) && !isReservedMigrationId(sessionID)) return 0;
+  try {
+    const sidecar = `${filename}.everme-migration.json`;
+    const info = await lstat(sidecar);
+    if (!info.isFile() || (info.mode & 511) !== 384 || info.size > 4096) {
+      throw new Error("invalid receipt metadata");
+    }
+    const receipt = JSON.parse(await readFile5(sidecar, "utf8"));
+    if (!Number.isSafeInteger(receipt.bytes) || receipt.bytes < 1 || receipt.bytes > 128 * 1024 * 1024 || !Number.isSafeInteger(receipt.turns) || receipt.turns < 1 || typeof receipt.sha256 !== "string") {
+      throw new Error("invalid receipt fields");
+    }
+    const hash = createHash4("sha256");
+    let lines = 0;
+    let length = 0;
+    let last;
+    for await (const chunk of createReadStream(filename, { start: 0, end: receipt.bytes - 1 })) {
+      hash.update(chunk);
+      length += chunk.length;
+      for (const byte of chunk) if (byte === 10) lines++;
+      last = chunk.at(-1);
+    }
+    if (length !== receipt.bytes || last !== 10 || hash.digest("hex") !== receipt.sha256) {
+      throw new Error("prefix digest mismatch");
+    }
+    return lines;
+  } catch {
+    throw new Error("EverMe migration receipt missing or transcript prefix changed");
+  }
+}
+
 // src/adapter.js
 import os5 from "node:os";
-import path9 from "node:path";
+import path10 from "node:path";
 
 // src/store-batches.js
-import { readFile as readFile5, readdir as readdir3 } from "node:fs/promises";
-import path8 from "node:path";
+import { readFile as readFile6, readdir as readdir3 } from "node:fs/promises";
+import path9 from "node:path";
 
 // src/transcript.js
-import { createReadStream } from "node:fs";
+import { createReadStream as createReadStream2 } from "node:fs";
 import { stat as stat3 } from "node:fs/promises";
-import path6 from "node:path";
+import path7 from "node:path";
 import { createInterface } from "node:readline";
 
 // src/desktop-files.js
 import os4 from "node:os";
-import path5 from "node:path";
+import path6 from "node:path";
 var MENTIONED = "# Files mentioned by the user:";
 var PASTED = "# Files pasted by the user:";
 var REQUESTS = /* @__PURE__ */ new Set(["## My request:", "## My request for Codex:"]);
@@ -4076,7 +4121,7 @@ var UPLOADED = { mentioned: "Uploaded file: ", pasted: "Uploaded pasted text: " 
 var LINE_RANGE = / \((?:lines \d+-\d+|line \d+)\)$/;
 var MEDIA_WRAPPER = /^<(?:image|audio) name=[^>]* path="([^"]*)">$/;
 function absolute(p) {
-  return path5.posix.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p);
+  return path6.posix.isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p);
 }
 function entry(line, section) {
   if (!line.startsWith("## ")) return null;
@@ -4139,16 +4184,16 @@ function desktopScaffold(text) {
   return null;
 }
 function codexAttachmentRoots(transcriptPath, env = process.env) {
-  const homes = [env.CODEX_HOME || path5.join(os4.homedir(), ".codex")];
-  let dir = typeof transcriptPath === "string" && transcriptPath ? path5.dirname(path5.resolve(transcriptPath)) : "";
-  while (dir && path5.dirname(dir) !== dir) {
-    if (["sessions", "archived_sessions"].includes(path5.basename(dir))) {
-      homes.push(path5.dirname(dir));
+  const homes = [env.CODEX_HOME || path6.join(os4.homedir(), ".codex")];
+  let dir = typeof transcriptPath === "string" && transcriptPath ? path6.dirname(path6.resolve(transcriptPath)) : "";
+  while (dir && path6.dirname(dir) !== dir) {
+    if (["sessions", "archived_sessions"].includes(path6.basename(dir))) {
+      homes.push(path6.dirname(dir));
       break;
     }
-    dir = path5.dirname(dir);
+    dir = path6.dirname(dir);
   }
-  return [...new Set(homes.map((home) => path5.join(home, "attachments")))];
+  return [...new Set(homes.map((home) => path6.join(home, "attachments")))];
 }
 var joined = (lines, request) => [lines.join("\n"), request].filter(Boolean).join("\n\n");
 var UTF82 = new TextDecoder("utf-8", { fatal: true });
@@ -4170,12 +4215,12 @@ function desktopFiles(scaffold, content, { roots, onDrop } = {}) {
   const all = [];
   for (const item of scaffold.items) {
     if (item.path && media.has(item.path)) continue;
-    let marker = item.path ? fileMarker(`${path5.basename(item.path)}${item.range || ""}`) : item.line;
+    let marker = item.path ? fileMarker(`${path6.basename(item.path)}${item.range || ""}`) : item.line;
     const paste = item.section === "pasted" && item.path && !item.ranged;
     if (paste && item.preview.trim()) marker = item.preview.trim();
     let attachment = null;
     if (item.path && !item.ranged) {
-      attachment = paste ? attachmentFromPath(item.path, { roots, onDrop }) : attachmentFromUserFile(item.path, { name: path5.basename(item.path), hostRoots: roots, onDrop });
+      attachment = paste ? attachmentFromPath(item.path, { roots, onDrop }) : attachmentFromUserFile(item.path, { name: path6.basename(item.path), hostRoots: roots, onDrop });
     }
     all.push(attachment && paste ? pastedText(attachment) || marker : marker);
     if (attachment) attachments.push(attachment);
@@ -4241,10 +4286,11 @@ function readCanonicalTranscript(transcriptPath, options = {}) {
 async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () => {
 } }) {
   if (!transcriptPath) return [];
+  const migrationLines = await migrationPrefixLines(transcriptPath);
   const legacyUsersBySegment = await collectLegacyUserMessages(transcriptPath);
   const fallbackTimestampBase = await transcriptFallbackTimestampBase(transcriptPath);
   const lines = createInterface({
-    input: createReadStream(transcriptPath, { encoding: "utf8" }),
+    input: createReadStream2(transcriptPath, { encoding: "utf8" }),
     crlfDelay: Infinity
   });
   const state = newParseState(legacyUsersBySegment);
@@ -4252,7 +4298,10 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
   let messages = [];
   const emitted = [];
   let lineNumber = 0;
+  let physicalLine = 0;
   for await (const rawLine of lines) {
+    physicalLine += 1;
+    if (physicalLine > 1 && physicalLine <= migrationLines) continue;
     const line = rawLine.trim();
     if (!line) continue;
     lineNumber += 1;
@@ -4267,6 +4316,7 @@ async function readTranscript(transcriptPath, { lastTurnOnly, diagnostic = () =>
     if (event?.type === "session_meta") {
       if (!state.sessionStart) state.sessionStart = normalizeTimestamp(payload?.timestamp, 0);
       observeSessionMeta(state, payload);
+      if (migrationLines > 0) state.historyMode = "paginated";
       if (lastTurnOnly) messages = [];
       continue;
     }
@@ -4392,7 +4442,7 @@ function setBoundaryMetadata(message, key, value) {
 async function collectLegacyUserMessages(transcriptPath) {
   const usersBySegment = [];
   const lines = createInterface({
-    input: createReadStream(transcriptPath, { encoding: "utf8" }),
+    input: createReadStream2(transcriptPath, { encoding: "utf8" }),
     crlfDelay: Infinity
   });
   const state = newParseState([]);
@@ -4606,7 +4656,7 @@ function recallText(prompt) {
   if (typeof prompt !== "string" || !prompt) return "";
   const request = humanRequest(prompt);
   if (!request.scaffold) return request.text;
-  const files = request.scaffold.items.map((item) => item.path ? fileMarker(`${path6.basename(item.path)}${item.range || ""}`) : item.line);
+  const files = request.scaffold.items.map((item) => item.path ? fileMarker(`${path7.basename(item.path)}${item.range || ""}`) : item.line);
   return [files.join("\n"), request.text].filter(Boolean).join("\n\n");
 }
 function humanRequest(text) {
@@ -4930,13 +4980,13 @@ function redactText(value) {
 }
 
 // src/fragment.js
-import { createReadStream as createReadStream2 } from "node:fs";
-import path7 from "node:path";
+import { createReadStream as createReadStream3 } from "node:fs";
+import path8 from "node:path";
 import { createInterface as createInterface2 } from "node:readline";
 var UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 var ROLLOUT = new RegExp(`^rollout-\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2}-(${UUID})(?:_(${UUID}))?\\.jsonl$`);
 async function readFragmentScope(transcriptPath) {
-  const stream = createReadStream2(transcriptPath, { encoding: "utf8" });
+  const stream = createReadStream3(transcriptPath, { encoding: "utf8" });
   const lines = createInterface2({ input: stream, crlfDelay: Infinity });
   try {
     for await (const line of lines) {
@@ -4948,7 +4998,7 @@ async function readFragmentScope(transcriptPath) {
       }
       if (event?.type !== "session_meta") continue;
       if (event.payload?.history_mode !== "paginated") return "";
-      const match = path7.basename(transcriptPath).match(ROLLOUT);
+      const match = path8.basename(transcriptPath).match(ROLLOUT);
       if (!match) {
         if (event.payload?.history_base?.thread_id) {
           throw new Error("codex paginated fragment has no native rollout filename identity");
@@ -4991,7 +5041,7 @@ async function readCodexStoreBatches(input, { checkpointStore, resumeFromStart =
     conversationId: input.sessionId,
     // A failed earlier Stop of this session (resumeFromStart) means the
     // older turns are this hook's own, not history from before the install.
-    initialTailOnly: !resumeFromStart,
+    initialTailOnly: !resumeFromStart && !isMigratedTranscript(input.transcriptPath),
     transcriptPath: input.transcriptPath
   });
   if (root) batches.push(root);
@@ -5057,14 +5107,14 @@ async function transcriptBatch({ checkpointStore, conversationId, initialTailOnl
 async function siblingRollouts(transcriptPath, options) {
   let names;
   try {
-    names = await readdir3(path8.dirname(transcriptPath));
+    names = await readdir3(path9.dirname(transcriptPath));
   } catch {
     return [];
   }
   const rollouts = [];
   for (const name of names) {
     if (!name.endsWith(".jsonl")) continue;
-    const candidatePath = path8.join(path8.dirname(transcriptPath), name);
+    const candidatePath = path9.join(path9.dirname(transcriptPath), name);
     if (candidatePath === transcriptPath) continue;
     const metadata = await rolloutMetadata(candidatePath, options);
     if (metadata?.id) rollouts.push({ ...metadata, path: candidatePath });
@@ -5106,7 +5156,7 @@ async function rolloutMetadata(transcriptPath, { metadataOnly = false } = {}) {
   if (!transcriptPath) return null;
   let raw;
   try {
-    raw = await readFile5(transcriptPath, "utf8");
+    raw = await readFile6(transcriptPath, "utf8");
   } catch {
     return null;
   }
@@ -5142,7 +5192,7 @@ async function rolloutMetadata(transcriptPath, { metadataOnly = false } = {}) {
 async function dispatchOf(parentPath, childId) {
   let raw;
   try {
-    raw = await readFile5(parentPath, "utf8");
+    raw = await readFile6(parentPath, "utf8");
   } catch {
     return {};
   }
@@ -5190,7 +5240,7 @@ function stringValue(value) {
 }
 
 // src/adapter.js
-var PKG_VERSION = true ? "0.7.17" : createRequire(import.meta.url)("../package.json").version;
+var PKG_VERSION = true ? "0.7.19" : createRequire(import.meta.url)("../package.json").version;
 var CONTEXT_EVENTS = /* @__PURE__ */ new Set(["SessionStart", "UserPromptSubmit"]);
 var codexAdapter = {
   platform: "codex",
@@ -5205,7 +5255,7 @@ var codexAdapter = {
   // the model cannot redeem is pure noise.
   skillFetch: true,
   envFile() {
-    return process.env.EVERME_ENV_FILE_PATH || path9.join(os5.homedir(), ".codex", "everme.env");
+    return process.env.EVERME_ENV_FILE_PATH || path10.join(os5.homedir(), ".codex", "everme.env");
   },
   normalizeInput(rawInput) {
     return {
