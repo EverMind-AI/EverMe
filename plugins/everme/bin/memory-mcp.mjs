@@ -17614,6 +17614,18 @@ async function execOnce(url, init, timeoutMs, requestId = "", { bounded = false 
   });
 }
 
+// ../agent-sdk/src/messages.js
+function extractText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content.map((p) => typeof p === "string" ? p : p?.text || p?.content || "").filter(Boolean).join("\n");
+  }
+  if (content && typeof content === "object" && typeof content.text === "string") {
+    return content.text;
+  }
+  return "";
+}
+
 // ../agent-sdk/src/attachments.js
 import fs from "node:fs";
 
@@ -18307,8 +18319,244 @@ function formatQueryStats(stats) {
   return `raw=${stats?.rawChars ?? 0} query=${stats?.queryChars ?? 0} clamped=${Boolean(stats?.clamped)} removed{${removed}}`;
 }
 
+// ../agent-sdk/src/local-mcp.js
+import { basename, delimiter, isAbsolute, join as join2 } from "node:path";
+import { existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { randomUUID as randomUUID2 } from "node:crypto";
+var LOCAL_ACTIONS = ["scan", "plan", "apply", "status", "undo", "pick"];
+var LOCAL_HOSTS = [
+  "claude-code",
+  "codex",
+  "antigravity",
+  "opencode",
+  "hermes",
+  "cursor",
+  "pi",
+  "qwencode",
+  "raven",
+  "kimicode",
+  "openclaw",
+  "minimaxcode",
+  "qwenwork",
+  "workbuddy",
+  "dsh"
+];
+var TARGET_FRONTENDS = ["desktop", "cli"];
+var REDACTION_PREFS = ["on", "off"];
+var MAX_MCP_CROSS_PROJECT_SESSION_LIMIT = 200;
+var STRING_ARRAY = { type: "array", items: { type: "string" } };
+var LOCAL_MIGRATE_TOOL = {
+  name: "mem_migrate",
+  description: 'Inspect or migrate local sessions, Skills, and MCP settings across all 15 supported Agents (T1 bidirectional: Claude Code, Codex, Pi, Qwen Code, Raven; T2 bidirectional with explicit quirks: Antigravity, OpenCode, Hermes, Kimi Code, OpenClaw; T3 source-only: Cursor, MiniMax Code, QwenWork, WorkBuddy, DSH) on this machine. Call only when the user explicitly requests migration. Default entry: call action="pick" first whenever the user asks to migrate or import sessions, Skills, or MCP settings, switch to another Agent to continue a conversation, or does not specify concrete sessions/parameters—this opens a single local browser picker page where the user chooses source/target hosts, filters by time/project/title, multi-selects items, previews (with per-item refresh), confirms, and views the result. Omit from/to to let the user pick available local hosts in the page, or prefill any known from/to/cwd/since/until/project/allProjects/limit. Pick opens the browser page directly (the model never receives the page URL) and returns {runId, state: "awaiting_selection"}; pass runId to action="status" to read the concise summary (source/target, selectedCount, summary, postPublishActions, warnings—never a full session list). Use action="scan" or action="plan" instead only when the user explicitly asks to only scan, only preview, or only check what can be migrated, or has already provided concrete parameters such as from/to/cwd/sessions: for action="scan", omit from to discover installed hosts and capability tiers, pass from and to with cwd for one workspace, or set allProjects=true / project / since / until / limit to filter across projects and time windows (cross-project scans default to the newest 50 sessions and top 50 most recently active projects, with a hard MCP limit of 200 sessions—check totalSessions/truncated/totalProjects/projectsTruncated and narrow with since/until/project/limit); for action="plan", pass cwd and either explicit sessions/skills/mcpServers or a time window (since/until + optional limit) to auto-select matching sessions in that workspace, and report any projectBinding, postPublishActions, warnings, redactions, or degraded items to the user. Optional redaction="on"|"off" (default "on") is supported on action="plan" and action="pick" for local-only migration: passing redaction="off" only pre-selects the full (unredacted) toggle on the local browser confirmation or picker preview page and never disables redaction by itself—human confirmation in the browser is always required. Preview, status, logs, and MCP responses never contain secret values (only suspected secret counts and redacted titles), and MCP plaintext credentials still require separate per-field checkboxes. Apply, undo, and pick require independent human action in the local browser; pass the returned runId to action="status". Always inspect state, summary, warnings, and per-item state/reason before reporting results and never describe partial, preserved, no-changes, cancelled, expired, or error outcomes as a full success: pick/status may also report state cancelled or expired (no files modified) in addition to apply states; undo summary reports {total, removed, alreadyRemoved, preserved, failed} with state completed (all removed or already absent), completed_with_preserved (one or more items were kept because they were continued, modified, or could not be verified as unchanged), or completed_with_errors (at least one item failed); apply/pick summary reports {total, migrated, alreadyExists, skipped, failed} with state completed, completed_with_skipped, completed_with_no_changes (zero items written), or completed_with_errors.',
+  inputSchema: {
+    type: "object",
+    required: ["action"],
+    additionalProperties: false,
+    properties: {
+      action: { type: "string", enum: LOCAL_ACTIONS },
+      from: { type: "string", enum: LOCAL_HOSTS },
+      to: { type: "string", enum: LOCAL_HOSTS },
+      cwd: { type: "string", description: "Absolute local workspace directory path. Required for plan; optional for scan when filtering by allProjects/project/since/until/limit." },
+      targetFrontend: { type: "string", enum: TARGET_FRONTENDS, description: "Optional target frontend selector (e.g. desktop or cli for antigravity)." },
+      since: { type: "string", description: "Include sessions updated at or after this time: relative duration (7d, 30d, 24h, 90m), YYYY-MM-DD (local 00:00:00), or RFC3339." },
+      until: { type: "string", description: "Include sessions updated at or before this time: YYYY-MM-DD (local 23:59:59.999999999) or RFC3339." },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: MAX_MCP_CROSS_PROJECT_SESSION_LIMIT,
+        description: "Maximum number of newest matching sessions to return or auto-select. Cross-project scan defaults to 50 (hard max 200; unlimited is not allowed over MCP)."
+      },
+      project: { type: "string", description: "Case-insensitive project filter: full path if containing '/', otherwise exact workspace directory basename or host project name." },
+      allProjects: {
+        type: "boolean",
+        description: "For scan only: scan sessions across all projects for the source host and return a per-project summary (defaults to newest 50 sessions and top 50 most recently active projects; use totalSessions/truncated/totalProjects/projectsTruncated to narrow)."
+      },
+      sessions: STRING_ARRAY,
+      skills: STRING_ARRAY,
+      mcpServers: STRING_ARRAY,
+      refresh: { type: "boolean", description: "Create a new target copy when source gained new turns." },
+      redaction: {
+        type: "string",
+        enum: REDACTION_PREFS,
+        description: 'For plan and pick (single-machine local migration only): "on" (default) redacts suspected secrets; "off" only pre-selects the full (unredacted) toggle on the browser confirmation or picker preview page and never takes effect without explicit human confirmation in the browser.'
+      },
+      planId: { type: "string" },
+      runId: { type: "string" }
+    }
+  },
+  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
+};
+var ALLOWED_KEYS = {
+  scan: ["from", "to", "cwd", "targetFrontend", "since", "until", "limit", "project", "allProjects"],
+  plan: ["from", "to", "cwd", "targetFrontend", "since", "until", "limit", "project", "sessions", "skills", "mcpServers", "refresh", "redaction"],
+  apply: ["planId"],
+  status: ["runId"],
+  undo: ["runId"],
+  pick: ["from", "to", "cwd", "targetFrontend", "since", "until", "limit", "project", "allProjects", "redaction"]
+};
+function resolveEvercliBinary() {
+  const override = process.env.EVERME_HELPER_PATH || "";
+  const pathCandidates = (process.env.PATH || "").split(delimiter).filter(Boolean).map((dir) => join2(dir, "evercli"));
+  const found = [override, ...pathCandidates].find(
+    (p) => isAbsolute(p) && ["evercli", "everme-desktop-helper"].includes(basename(p)) && existsSync(p)
+  );
+  return found || "evercli";
+}
+function formatMigrationCliError(reply) {
+  const errObj = reply?.error || {};
+  const reason = typeof errObj?.detail?.migrationReason === "string" ? errObj.detail.migrationReason : "";
+  const message = typeof errObj?.message === "string" && errObj.message.trim() ? redactError(errObj.message.trim()) : "Local migration command failed.";
+  const err = new Error(reason ? `[${reason}] ${message}` : message);
+  if (reason) err.migrationReason = reason;
+  return err;
+}
+async function runLocalMigration(args = {}) {
+  const { action, ...input } = args;
+  if (!LOCAL_ACTIONS.includes(action)) {
+    throw new TypeError(`unknown migration action: ${String(action)}`);
+  }
+  const unexpected = Object.keys(input).filter((k) => !ALLOWED_KEYS[action].includes(k));
+  if (unexpected.length > 0) {
+    throw new TypeError(`unexpected migration parameter(s) for ${action}: ${unexpected.join(", ")}`);
+  }
+  return new Promise((resolve, reject) => {
+    const bin = resolveEvercliBinary();
+    const child = spawn(bin, ["sessions", "migrate", action, "--mcp-stdio", "--format", "json"], {
+      // Browser approvals and interactive picker sessions outlive an MCP call
+      // once the initial awaiting_* envelope has been returned to the host.
+      detached: action === "apply" || action === "undo" || action === "pick",
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (err, data) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(data);
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      finish(new Error("Local migration timed out waiting for evercli response."));
+    }, 45e3);
+    child.once("error", (err) => {
+      finish(new Error(`Local migration requires evercli on PATH or EVERME_HELPER_PATH (${redactError(err.message)}).`));
+    });
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < 4096) stderr += chunk;
+    });
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      if (stdout.length > 16 * 1024 * 1024) {
+        child.kill();
+        finish(new Error("Local migration response exceeded 16 MiB limit."));
+        return;
+      }
+      try {
+        const reply = JSON.parse(stdout);
+        if (reply.ok === true) {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          child.unref();
+          finish(null, reply.data);
+        } else {
+          finish(formatMigrationCliError(reply));
+        }
+      } catch {
+      }
+    });
+    child.once("close", (code) => {
+      if (settled) return;
+      try {
+        const reply = JSON.parse(stdout);
+        if (reply.ok === true) {
+          finish(null, reply.data);
+        } else {
+          finish(formatMigrationCliError(reply));
+        }
+        return;
+      } catch {
+      }
+      const detail = redactError((stderr || stdout || "").trim());
+      finish(new Error(detail ? `Local migration exited with code ${code}: ${detail}` : `Local migration exited with code ${code} without a JSON response.`));
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+function formatMigrationMcpResponse(data) {
+  const payload = data ?? {};
+  const response = {
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }]
+  };
+  if (payload && typeof payload === "object" && (payload.state === "completed_with_errors" || payload.state === "failed")) {
+    response.isError = true;
+  }
+  return response;
+}
+var LOCAL_SAVE_FACT_TOOL = {
+  name: "mem_save_fact",
+  title: "Save fact about user",
+  description: "Save a durable preference, habit, trait, or decision about the user only when they explicitly ask you to remember it. Send the fact alone. A result with extracted or profileUpdated true confirms the profile was updated.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      fact: { type: "string", description: "One user-stated fact. Ignored when messages are supplied." },
+      messages: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            role: { type: "string", enum: ["user", "assistant"] },
+            content: { description: "String text or array of content items." },
+            timestamp: { type: "integer", description: "Unix milliseconds. Defaults to now." }
+          },
+          required: ["role"]
+        }
+      },
+      sessionKey: { type: "string" },
+      newSession: { type: "boolean" },
+      flush: { type: "boolean", default: true }
+    }
+  },
+  annotations: { readOnlyHint: false }
+};
+async function saveLocalFact(client, args = {}) {
+  const messages = Array.isArray(args.messages) && args.messages.length > 0 ? args.messages : [{ role: "user", content: typeof args.fact === "string" ? args.fact : "" }];
+  if (messages.some((m) => !["user", "assistant"].includes(m?.role))) {
+    throw new TypeError("mem_save_fact accepts only user and assistant messages.");
+  }
+  const now = Date.now();
+  const entries = messages.filter((m) => extractText(m.content).trim()).map((m, idx) => ({
+    role: m.role,
+    content: m.content,
+    timestamp: Number.isSafeInteger(m.timestamp) && m.timestamp > 0 ? m.timestamp : now + idx
+  }));
+  if (!entries.length) {
+    throw new TypeError("mem_save_fact requires a fact or non-empty messages.");
+  }
+  const sessionKey = typeof args.sessionKey === "string" && args.sessionKey.trim() || (args.newSession === true ? `conv_${randomUUID2().replaceAll("-", "")}` : "default");
+  const { result } = await requestMeta(client, "POST", "/mem/personal", {
+    conversationId: sessionKey,
+    messages: entries,
+    flush: args.flush !== false
+  });
+  return {
+    saved: true,
+    accepted: true,
+    status: result?.status || null,
+    messageCount: result?.messageCount || 0,
+    flushed: result?.flushed === true,
+    extracted: result?.extracted === true,
+    profileUpdated: result?.extracted === true,
+    ...sessionKey === "default" ? {} : { sessionKey }
+  };
+}
+
 // ../memory-mcp/src/mcp.js
-var PKG_VERSION = true ? "0.7.17" : createRequire(import.meta.url)("../package.json").version;
+var PKG_VERSION = true ? "0.7.19" : createRequire(import.meta.url)("../package.json").version;
 var EVERME_MCP_INSTRUCTIONS = [
   "EverMe is the user's long-term memory across sessions.",
   "",
@@ -18437,7 +18685,7 @@ var QUERY_TIME_HYGIENE = [
   '"recall pipeline decision" — "last Tuesday" belongs in startTime/endTime,',
   "and leaving it in the query dilutes the match."
 ].join("\n");
-function createMcpServer({ logger: logger2, config: config2 } = {}) {
+function createMcpServer({ logger: logger2, config: config2, localStdio = false } = {}) {
   const log = logger2 || { info() {
   }, warn() {
   } };
@@ -18456,7 +18704,10 @@ function createMcpServer({ logger: logger2, config: config2 } = {}) {
         // `subscribe` — push-based memory updates are out of V1.1 scope.
         resources: {}
       },
-      instructions: brandStrings(EVERME_MCP_INSTRUCTIONS, brandOf(process.env))
+      instructions: brandStrings(localStdio ? EVERME_MCP_INSTRUCTIONS.replace(
+        "When neither block appears, this connection only reads EverMe memory.\nWhether the conversation is being kept is up to the host, so do not tell\nthe user something has been saved through you.",
+        "Call mem_save_fact only when the user explicitly asks to save a durable fact. Use mem_migrate only on explicit local migration requests."
+      ) : EVERME_MCP_INSTRUCTIONS, brandOf(process.env))
     }
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => brandStrings({
@@ -18504,7 +18755,8 @@ function createMcpServer({ logger: logger2, config: config2 } = {}) {
             }
           }
         }
-      }
+      },
+      ...localStdio ? [LOCAL_MIGRATE_TOOL, LOCAL_SAVE_FACT_TOOL] : []
     ]
   }, brandOf(process.env)));
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
@@ -18512,6 +18764,10 @@ function createMcpServer({ logger: logger2, config: config2 } = {}) {
     const args = req.params.arguments || {};
     try {
       switch (name) {
+        case "mem_migrate":
+          return localStdio ? formatMigrationMcpResponse(await runLocalMigration(args)) : errResp(`unknown tool: ${name}`);
+        case "mem_save_fact":
+          return localStdio ? ok(await saveLocalFact(client, args)) : errResp(`unknown tool: ${name}`);
         case "mem_search": {
           const { query, stats } = extractUserIntent(args.query);
           log.info?.(`[everme] mem_search query: ${formatQueryStats(stats)}`);
@@ -18679,6 +18935,11 @@ _(no matching memories)_`;
 
 ${trimmed}`;
 }
+function ok(data) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(data ?? {}, null, 2) }]
+  };
+}
 function okMarkdown(text) {
   return {
     content: [{ type: "text", text: String(text ?? "") }]
@@ -18715,7 +18976,7 @@ var logger = {
 (async () => {
   let server, dispose;
   try {
-    ({ server, dispose } = createMcpServer({ logger }));
+    ({ server, dispose } = createMcpServer({ logger, localStdio: true }));
   } catch (err) {
     console.error(`[everme-mcp] boot failed: ${err?.message || err}`);
     process.exit(1);
