@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "everme": {
-      "url": "https://api.everme.evermind.ai/mcp"
+      "serverUrl": "https://api.everme.evermind.ai/mcp"
     }
   }
 }
