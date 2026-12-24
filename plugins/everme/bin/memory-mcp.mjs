@@ -18251,14 +18251,22 @@ var STRIP_RULES = [
   ["attachment", /<(?:attachment|tool_result|function_results)>[\s\S]*?<\/(?:attachment|tool_result|function_results)>/gi]
 ];
 var QUOTED_PATH_RE = /"((?:\/|[A-Za-z]:[\\/])[^"\n]*[\\/]([^"\n\\/]+))"/g;
-var POSIX_PATH_RE = /(?<=^|[\s"'(\[<=@:])\/(?:[^\s/"'<>[\]()]+\/)+([^\s/"'<>[\]()]+)/g;
-var WINDOWS_PATH_RE = /(?<=^|[\s"'(\[<=@:])[A-Za-z]:\\(?:[^\s\\"'<>]+\\)+([^\s\\"'<>]+)/g;
+var POSIX_PATH_RE = /(?<=^|[\s"'(\[<=@:])(?<!(?:^|[\s"'(\[<=@:])[A-Za-z]:)\/(?:[^\s/"'<>[\]()]+\/)+([^\s/"'<>[\]()]+)/g;
+var WINDOWS_PATH_RE = /(?<=^|[\s"'(\[<=@:])[A-Za-z]:[\\/](?:[^\s\\/"'<>]+[\\/])+([^\s\\/"'<>]+)/g;
 var PATH_TAIL_RE = /[.,;:!?)\]。，；：！？）]+$/;
 var PLACEHOLDER_RE = /\[Image #\d+\]/g;
 var FILE_BLOCK_RE = /<file name="([^"\n]+)">[\s\S]*?<\/file>/g;
-var LOCAL_ROOT_RE = /^(?:\/(?:Users|home)\/[^/]+\/|\/root\/|\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)\/|[A-Za-z]:\\Users\\[^\\]+\\)/;
+var LOCAL_ROOT_RE = /^(?:\/(?:Users|home)\/[^/]+\/|\/root\/|\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)\/|[A-Za-z]:[\\/][Uu][Ss][Ee][Rr][Ss][\\/][^\\/]+[\\/]|[A-Za-z]:[\\/][Ww][Ii][Nn][Dd][Oo][Ww][Ss][\\/][Tt][Ee][Mm][Pp][\\/])/;
+var WIN_DRIVE_ROOT_RE = /^[A-Za-z]:(?:\/|$)/;
 function under(root, p) {
-  return Boolean(root) && root.length > 1 && (p.startsWith(`${root}/`) || p.startsWith(`${root}\\`));
+  if (!root || !p) return false;
+  const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!normRoot || normRoot.length <= 1 || /^[A-Za-z]:$/.test(normRoot)) return false;
+  const normP = p.replaceAll("\\", "/");
+  if (WIN_DRIVE_ROOT_RE.test(normRoot)) {
+    return normP.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`);
+  }
+  return normP.startsWith(`${normRoot}/`);
 }
 var MOUNT_ROOT_RE = /^\/(?:Volumes|mnt|media|net|Network|run\/media)\//;
 function localFile(p) {
@@ -18270,14 +18278,20 @@ function localFile(p) {
     return false;
   }
 }
+function foldLocalFile(file, name) {
+  if (/^[A-Za-z]:\//.test(file) && os2.homedir().startsWith("/") && !LOCAL_ROOT_RE.test(file)) {
+    const posix = file.slice(2);
+    return !posix.startsWith("//") && localFile(posix) ? file.slice(0, 2) + name : file;
+  }
+  return localFile(file) ? name : file;
+}
 function withoutLocalPaths(text) {
   const keepName = (whole, name) => {
     const tail = PATH_TAIL_RE.exec(name)?.[0] || "";
     const file = whole.slice(0, whole.length - tail.length);
-    if (!localFile(file)) return whole;
-    return `${name.slice(0, name.length - tail.length)}${tail}`;
+    return foldLocalFile(file, name.slice(0, name.length - tail.length)) + tail;
   };
-  return text.replace(QUOTED_PATH_RE, (whole, p, name) => localFile(p) ? `"${name}"` : whole).replace(POSIX_PATH_RE, keepName).replace(WINDOWS_PATH_RE, keepName);
+  return text.replace(QUOTED_PATH_RE, (_whole, p, name) => `"${foldLocalFile(p, name)}"`).replace(WINDOWS_PATH_RE, keepName).replace(POSIX_PATH_RE, keepName);
 }
 var LEADING_COMMAND_RE = /^\s*\/[^\s]+(?:\s+|$)/u;
 var FENCED_CODE_RE = /```[\s\S]*?(?:```|$)/g;
@@ -18314,6 +18328,10 @@ function extractUserIntent(text) {
     stats: { rawChars: raw.length, queryChars: working.length, removed, clamped }
   };
 }
+function sanitizeRecallQuery(text, { pathsOnly = false } = {}) {
+  if (pathsOnly) return withoutLocalPaths(String(text ?? ""));
+  return extractUserIntent(text).query;
+}
 function formatQueryStats(stats) {
   const removed = Object.entries(stats?.removed || {}).sort(([, a], [, b]) => b - a).map(([name, chars]) => `${name}:${chars}`).join(",");
   return `raw=${stats?.rawChars ?? 0} query=${stats?.queryChars ?? 0} clamped=${Boolean(stats?.clamped)} removed{${removed}}`;
@@ -18348,7 +18366,7 @@ var MAX_MCP_CROSS_PROJECT_SESSION_LIMIT = 200;
 var STRING_ARRAY = { type: "array", items: { type: "string" } };
 var LOCAL_MIGRATE_TOOL = {
   name: "mem_migrate",
-  description: 'Inspect or migrate local sessions, Skills, and MCP settings across all 15 supported Agents (T1 bidirectional: Claude Code, Codex, Pi, Qwen Code, Raven; T2 bidirectional with explicit quirks: Antigravity, OpenCode, Hermes, Kimi Code, OpenClaw; T3 source-only: Cursor, MiniMax Code, QwenWork, WorkBuddy, DSH) on this machine. Call only when the user explicitly requests migration. Default entry: call action="pick" first whenever the user asks to migrate or import sessions, Skills, or MCP settings, switch to another Agent to continue a conversation, or does not specify concrete sessions/parameters—this opens a single local browser picker page where the user chooses source/target hosts, filters by time/project/title, multi-selects items, previews (with per-item refresh), confirms, and views the result. Omit from/to to let the user pick available local hosts in the page, or prefill any known from/to/cwd/since/until/project/allProjects/limit. Pick opens the browser page directly (the model never receives the page URL) and returns {runId, state: "awaiting_selection"}; pass runId to action="status" to read the concise summary (source/target, selectedCount, summary, postPublishActions, warnings—never a full session list). Use action="scan" or action="plan" instead only when the user explicitly asks to only scan, only preview, or only check what can be migrated, or has already provided concrete parameters such as from/to/cwd/sessions: for action="scan", omit from to discover installed hosts and capability tiers, pass from and to with cwd for one workspace, or set allProjects=true / project / since / until / limit to filter across projects and time windows (cross-project scans default to the newest 50 sessions and top 50 most recently active projects, with a hard MCP limit of 200 sessions—check totalSessions/truncated/totalProjects/projectsTruncated and narrow with since/until/project/limit); for action="plan", pass cwd and either explicit sessions/skills/mcpServers or a time window (since/until + optional limit) to auto-select matching sessions in that workspace, and report any projectBinding, postPublishActions, warnings, redactions, or degraded items to the user. Optional redaction="on"|"off" (default "on") is supported on action="plan" and action="pick" for local-only migration: passing redaction="off" only pre-selects the full (unredacted) toggle on the local browser confirmation or picker preview page and never disables redaction by itself—human confirmation in the browser is always required. Preview, status, logs, and MCP responses never contain secret values (only suspected secret counts and redacted titles), and MCP plaintext credentials still require separate per-field checkboxes. Apply, undo, and pick require independent human action in the local browser; pass the returned runId to action="status". Always inspect state, summary, warnings, and per-item state/reason before reporting results and never describe partial, preserved, no-changes, cancelled, expired, or error outcomes as a full success: pick/status may also report state cancelled or expired (no files modified) in addition to apply states; undo summary reports {total, removed, alreadyRemoved, preserved, failed} with state completed (all removed or already absent), completed_with_preserved (one or more items were kept because they were continued, modified, or could not be verified as unchanged), or completed_with_errors (at least one item failed); apply/pick summary reports {total, migrated, alreadyExists, skipped, failed} with state completed, completed_with_skipped, completed_with_no_changes (zero items written), or completed_with_errors.',
+  description: `Inspect or migrate local sessions, Skills, and MCP settings across all 15 supported Agents (T1 bidirectional: Claude Code, Codex, Pi, Qwen Code, Raven; T2 bidirectional with explicit quirks: Antigravity, OpenCode, Hermes, Kimi Code, OpenClaw; T3 source-only: Cursor, MiniMax Code, QwenWork, WorkBuddy, DSH) on this machine, and bring over sessions that EverMe collected from the user's other devices. Call only when the user explicitly requests migration. Default entry: call action="pick" first whenever the user asks to migrate or import sessions, Skills, or MCP settings, switch to another Agent to continue a conversation, or does not specify concrete sessions/parameters—this opens a single local browser picker page where the user chooses source/target hosts, filters by time/project/title, multi-selects items, previews (with per-item refresh), confirms, and views the result. For sessions from another device or computer, call action="pick" without from or sessions: the page lists this machine's sessions together with the ones EverMe collected from the user's other devices, and the user can switch to cloud only and choose the device, project, and target workspace there; scan and plan read this machine only. Omit from/to to let the user pick available local hosts in the page, or prefill any known from/to/cwd/since/until/project/allProjects/limit. Pick opens the browser page directly (the model never receives the page URL) and returns {runId, state: "awaiting_selection"}; pass runId to action="status" to read the concise summary (source/target, selectedCount, summary, postPublishActions, warnings—never a full session list). Use action="scan" or action="plan" instead only when the user explicitly asks to only scan, only preview, or only check what can be migrated, or has already provided concrete parameters such as from/to/cwd/sessions: for action="scan", omit from to discover installed hosts and capability tiers, pass from and to with cwd for one workspace, or set allProjects=true / project / since / until / limit to filter across projects and time windows (cross-project scans default to the newest 50 sessions and top 50 most recently active projects, with a hard MCP limit of 200 sessions—check totalSessions/truncated/totalProjects/projectsTruncated and narrow with since/until/project/limit); for action="plan", pass cwd and either explicit sessions/skills/mcpServers or a time window (since/until + optional limit) to auto-select matching sessions in that workspace, and report any projectBinding, postPublishActions, warnings, redactions, or degraded items to the user. Optional redaction="on"|"off" (default "on") is supported on action="plan" and action="pick" for local-only migration: passing redaction="off" only pre-selects the full (unredacted) toggle on the local browser confirmation or picker preview page and never disables redaction by itself—human confirmation in the browser is always required. Preview, status, logs, and MCP responses never contain secret values (only suspected secret counts and redacted titles), and MCP plaintext credentials still require separate per-field checkboxes. Apply, undo, and pick require independent human action in the local browser; pass the returned runId to action="status". Always inspect state, summary, warnings, and per-item state/reason before reporting results and never describe partial, preserved, no-changes, cancelled, expired, or error outcomes as a full success: pick/status may also report state cancelled or expired (no files modified) in addition to apply states; undo summary reports {total, removed, alreadyRemoved, preserved, failed} with state completed (all removed or already absent), completed_with_preserved (one or more items were kept because they were continued, modified, or could not be verified as unchanged), or completed_with_errors (at least one item failed); apply/pick summary reports {total, migrated, alreadyExists, skipped, failed} with state completed, completed_with_skipped, completed_with_no_changes (zero items written), or completed_with_errors.`,
   inputSchema: {
     type: "object",
     required: ["action"],
@@ -18397,9 +18415,17 @@ var ALLOWED_KEYS = {
 };
 function resolveEvercliBinary() {
   const override = process.env.EVERME_HELPER_PATH || "";
-  const pathCandidates = (process.env.PATH || "").split(delimiter).filter(Boolean).map((dir) => join2(dir, "evercli"));
+  const isWin = process.platform === "win32";
+  const allowed = new Set(
+    isWin ? ["evercli", "evercli.exe", "evercli.cmd", "everme-desktop-helper", "everme-desktop-helper.exe"] : ["evercli", "everme-desktop-helper"]
+  );
+  const pathNames = isWin ? ["evercli.exe", "evercli.cmd", "evercli"] : ["evercli"];
+  const pathCandidates = [];
+  for (const dir of (process.env.PATH || "").split(delimiter).filter(Boolean)) {
+    for (const name of pathNames) pathCandidates.push(join2(dir, name));
+  }
   const found = [override, ...pathCandidates].find(
-    (p) => isAbsolute(p) && ["evercli", "everme-desktop-helper"].includes(basename(p)) && existsSync(p)
+    (p) => isAbsolute(p) && allowed.has(isWin ? basename(p).toLowerCase() : basename(p)) && existsSync(p)
   );
   return found || "evercli";
 }
@@ -18410,6 +18436,31 @@ function formatMigrationCliError(reply) {
   const err = new Error(reason ? `[${reason}] ${message}` : message);
   if (reason) err.migrationReason = reason;
   return err;
+}
+function cmdQuote(arg) {
+  const s = String(arg);
+  if (!/[\s"&|<>^()!%]/.test(s) && s.length > 0) return s;
+  return `"${s.replaceAll('"', '""')}"`;
+}
+function buildLocalMigrationSpawn(bin, action, { platform = process.platform, comSpec = process.env.ComSpec || "cmd.exe" } = {}) {
+  const isWin = platform === "win32";
+  const cliArgs = ["sessions", "migrate", action, "--mcp-stdio", "--format", "json"];
+  const useCmd = isWin && /\.(cmd|bat)$/i.test(bin);
+  const spawnBin = useCmd ? comSpec : bin;
+  const spawnArgs = useCmd ? ["/d", "/s", "/c", `"${[cmdQuote(bin), ...cliArgs.map(cmdQuote)].join(" ")}"`] : cliArgs;
+  return {
+    file: spawnBin,
+    args: spawnArgs,
+    options: {
+      // Browser approvals and interactive picker sessions outlive an MCP call
+      // once the initial awaiting_* envelope has been returned to the host.
+      // Do not detach cmd.exe wrappers on Windows: DETACHED_PROCESS keeps piped stdin open in children.
+      detached: !useCmd && (action === "apply" || action === "undo" || action === "pick"),
+      windowsHide: true,
+      ...useCmd ? { windowsVerbatimArguments: true } : {},
+      stdio: ["pipe", "pipe", "pipe"]
+    }
+  };
 }
 async function runLocalMigration(args = {}) {
   const { action, ...input } = args;
@@ -18422,12 +18473,8 @@ async function runLocalMigration(args = {}) {
   }
   return new Promise((resolve, reject) => {
     const bin = resolveEvercliBinary();
-    const child = spawn(bin, ["sessions", "migrate", action, "--mcp-stdio", "--format", "json"], {
-      // Browser approvals and interactive picker sessions outlive an MCP call
-      // once the initial awaiting_* envelope has been returned to the host.
-      detached: action === "apply" || action === "undo" || action === "pick",
-      stdio: ["pipe", "pipe", "pipe"]
-    });
+    const spec = buildLocalMigrationSpawn(bin, action);
+    const child = spawn(spec.file, spec.args, spec.options);
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -18556,10 +18603,9 @@ async function saveLocalFact(client, args = {}) {
 }
 
 // ../memory-mcp/src/mcp.js
-var PKG_VERSION = true ? "0.7.19" : createRequire(import.meta.url)("../package.json").version;
-var EVERME_MCP_INSTRUCTIONS = [
-  "EverMe is the user's long-term memory across sessions.",
-  "",
+var PKG_VERSION = true ? "0.7.21" : createRequire(import.meta.url)("../package.json").version;
+var INSTRUCTIONS_INTRO = "EverMe is the user's long-term memory across sessions.";
+var INSTRUCTIONS_READ_ONLY_SAVING = [
   "When a <everme_profile> or <everme_recall> block appears in your context,",
   "this host keeps that memory on its own: what matters in the conversation —",
   "preferences, decisions, the work you do together — is retained without",
@@ -18571,8 +18617,28 @@ var EVERME_MCP_INSTRUCTIONS = [
   "",
   "When neither block appears, this connection only reads EverMe memory.",
   "Whether the conversation is being kept is up to the host, so do not tell",
-  "the user something has been saved through you.",
+  "the user something has been saved through you."
+].join("\n");
+var INSTRUCTIONS_LOCAL_SAVING = [
+  "When a <everme_profile> or <everme_recall> block appears in your context,",
+  "this host also keeps memory from the conversation on its own, but that",
+  "capture is batched and can take a while to reach the user's other agents.",
   "",
+  "When the user explicitly asks you to remember a durable fact about",
+  "themselves — a preference, habit, trait, or decision — call `mem_save_fact`",
+  `with that fact alone, then acknowledge briefly ("Noted — I'll remember`,
+  'that."). The call makes the fact available to their other agents right',
+  "away. Do not call it for ordinary conversation or for anything the user did",
+  "not ask you to keep. Without a `mem_save_fact` call, do not tell the user",
+  "something has been saved unless one of the blocks above shows this host",
+  'keeps memory. If they ask how it works, "EverMe keeps a memory of our',
+  'conversations" is the whole story from their side.',
+  "",
+  "Call `mem_migrate` only when the user explicitly asks to move sessions,",
+  "Skills, or MCP connections to another agent on this machine, or to bring",
+  "sessions over from their other devices."
+].join("\n");
+var INSTRUCTIONS_READ_TOOLS = [
   "Three read tools bring memory into the conversation. Use them on your own",
   'judgment rather than waiting to be asked to "recall":',
   "1. START of a session — if no non-empty <everme_profile> block was injected, call `mem_context` once. It returns the user's durable Profile ONLY (no semantic search, no episodes, no raw transcript). Do not re-fetch it later in the session unless the user asks to refresh the profile.",
@@ -18593,6 +18659,16 @@ var EVERME_MCP_INSTRUCTIONS = [
   "  mem://search?q={query}    → search results (equivalent to mem_search)",
   "  mem://skill?id={id}       → one agent skill's full text (equivalent to mem_skill)"
 ].join("\n");
+var EVERME_MCP_INSTRUCTIONS = [
+  INSTRUCTIONS_INTRO,
+  INSTRUCTIONS_READ_ONLY_SAVING,
+  INSTRUCTIONS_READ_TOOLS
+].join("\n\n");
+var EVERME_LOCAL_MCP_INSTRUCTIONS = [
+  INSTRUCTIONS_INTRO,
+  INSTRUCTIONS_LOCAL_SAVING,
+  INSTRUCTIONS_READ_TOOLS
+].join("\n\n");
 var MEM_RESOURCE_PROFILE_URI = "mem://profile";
 var MEM_RESOURCE_SEARCH_TEMPLATE = "mem://search?q={query}&topK={topK}";
 var MEM_RESOURCE_SKILL_TEMPLATE = "mem://skill?id={id}";
@@ -18690,7 +18766,14 @@ function createMcpServer({ logger: logger2, config: config2, localStdio = false 
   }, warn() {
   } };
   const cfg = resolveConfig({ ...config2 || {}, clientKind: "mcp", clientVersion: PKG_VERSION });
-  assertConfigUsable(cfg, { requireAgentId: config2 === void 0 });
+  let notConfigured = "";
+  try {
+    assertConfigUsable(cfg, { requireAgentId: config2 === void 0 });
+  } catch (err) {
+    if (!localStdio) throw err;
+    notConfigured = `${brandName()} not configured: ${err.message.replace(/^\S+ plugin: /, "")}`;
+    log.warn?.(notConfigured);
+  }
   const client = createClient(cfg, log);
   const skillCache = createSkillContentCache();
   const server = new Server(
@@ -18704,10 +18787,7 @@ function createMcpServer({ logger: logger2, config: config2, localStdio = false 
         // `subscribe` — push-based memory updates are out of V1.1 scope.
         resources: {}
       },
-      instructions: brandStrings(localStdio ? EVERME_MCP_INSTRUCTIONS.replace(
-        "When neither block appears, this connection only reads EverMe memory.\nWhether the conversation is being kept is up to the host, so do not tell\nthe user something has been saved through you.",
-        "Call mem_save_fact only when the user explicitly asks to save a durable fact. Use mem_migrate only on explicit local migration requests."
-      ) : EVERME_MCP_INSTRUCTIONS, brandOf(process.env))
+      instructions: brandStrings(localStdio ? EVERME_LOCAL_MCP_INSTRUCTIONS : EVERME_MCP_INSTRUCTIONS, brandOf(process.env))
     }
   );
   server.setRequestHandler(ListToolsRequestSchema, async () => brandStrings({
@@ -18762,6 +18842,7 @@ function createMcpServer({ logger: logger2, config: config2, localStdio = false 
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
     const name = req.params.name;
     const args = req.params.arguments || {};
+    if (notConfigured && name !== "mem_migrate") return errResp(notConfigured);
     try {
       switch (name) {
         case "mem_migrate":
@@ -18839,6 +18920,7 @@ function createMcpServer({ logger: logger2, config: config2, localStdio = false 
   }, brandOf(process.env)));
   server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
     const uri = req?.params?.uri || "";
+    if (notConfigured) throw new Error(notConfigured);
     try {
       let parsed;
       try {
@@ -18858,7 +18940,8 @@ function createMcpServer({ logger: logger2, config: config2, localStdio = false 
         };
       }
       if (parsed.host === "search") {
-        const { query, topK } = parseMemSearchURI(uri, cfg.topK);
+        const { query: rawQuery, topK } = parseMemSearchURI(uri, cfg.topK);
+        const query = sanitizeRecallQuery(rawQuery, { pathsOnly: true });
         if (!query) {
           throw new Error(`mem://search requires non-empty 'q' parameter; got URI: ${uri}`);
         }

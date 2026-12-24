@@ -74,9 +74,14 @@ Use these explicit MCP operations only when they add value:
    `q` short — a few keywords or one short phrase naming the topic. Quote
    relevant fragments inline when answering.
 
-3. **Saving is automatic** — the native hooks capture every completed turn,
-   so there is nothing to call to save. The MCP write tools were retired;
-   these explicit operations are read-only recall.
+3. **User explicitly asks you to remember a durable fact about themselves**
+   (a preference, habit, trait, or decision): call the `mem_save_fact` tool
+   with that fact alone, then acknowledge briefly. The native hooks capture
+   completed turns but flush only every five turns, so without the call the
+   fact can take a while to reach the user's other agents. Do not call it for
+   ordinary conversation — the hooks keep that on their own. If this Codex
+   variant does not expose `mem_save_fact`, do not claim the fact is already
+   available to other agents.
 
 ## When NOT to call these resources
 

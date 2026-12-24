@@ -888,6 +888,7 @@ function createTranscriptCheckpointStore({
         return {
           initialized: parsed.initialized === true,
           uploadedCount: nonNegativeInteger(parsed.uploadedCount),
+          ...parsed.pendingFlush === true ? { pendingFlush: true } : {},
           ...Array.isArray(parsed.nativeMessageIds) ? { nativeMessageIds: parsed.nativeMessageIds } : {},
           // The message shape the count was taken in (legacy-shape.js);
           // absent in a checkpoint an earlier release wrote.
@@ -902,6 +903,7 @@ function createTranscriptCheckpointStore({
       await mkdir(stateDir, { recursive: true, mode: 448 });
       const file = fileFor(stateId);
       const next = { initialized: true, uploadedCount: nonNegativeInteger(uploadedCount) };
+      if (identity.pendingFlush === true) next.pendingFlush = true;
       if (Array.isArray(identity.nativeMessageIds)) next.nativeMessageIds = identity.nativeMessageIds;
       if (positiveInteger(identity.shape)) next.shape = identity.shape;
       await writeState(file, next);
@@ -3148,14 +3150,22 @@ var STRIP_RULES = [
   ["attachment", /<(?:attachment|tool_result|function_results)>[\s\S]*?<\/(?:attachment|tool_result|function_results)>/gi]
 ];
 var QUOTED_PATH_RE = /"((?:\/|[A-Za-z]:[\\/])[^"\n]*[\\/]([^"\n\\/]+))"/g;
-var POSIX_PATH_RE = /(?<=^|[\s"'(\[<=@:])\/(?:[^\s/"'<>[\]()]+\/)+([^\s/"'<>[\]()]+)/g;
-var WINDOWS_PATH_RE = /(?<=^|[\s"'(\[<=@:])[A-Za-z]:\\(?:[^\s\\"'<>]+\\)+([^\s\\"'<>]+)/g;
+var POSIX_PATH_RE = /(?<=^|[\s"'(\[<=@:])(?<!(?:^|[\s"'(\[<=@:])[A-Za-z]:)\/(?:[^\s/"'<>[\]()]+\/)+([^\s/"'<>[\]()]+)/g;
+var WINDOWS_PATH_RE = /(?<=^|[\s"'(\[<=@:])[A-Za-z]:[\\/](?:[^\s\\/"'<>]+[\\/])+([^\s\\/"'<>]+)/g;
 var PATH_TAIL_RE = /[.,;:!?)\]。，；：！？）]+$/;
 var PLACEHOLDER_RE = /\[Image #\d+\]/g;
 var FILE_BLOCK_RE = /<file name="([^"\n]+)">[\s\S]*?<\/file>/g;
-var LOCAL_ROOT_RE = /^(?:\/(?:Users|home)\/[^/]+\/|\/root\/|\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)\/|[A-Za-z]:\\Users\\[^\\]+\\)/;
+var LOCAL_ROOT_RE = /^(?:\/(?:Users|home)\/[^/]+\/|\/root\/|\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)\/|[A-Za-z]:[\\/][Uu][Ss][Ee][Rr][Ss][\\/][^\\/]+[\\/]|[A-Za-z]:[\\/][Ww][Ii][Nn][Dd][Oo][Ww][Ss][\\/][Tt][Ee][Mm][Pp][\\/])/;
+var WIN_DRIVE_ROOT_RE = /^[A-Za-z]:(?:\/|$)/;
 function under(root, p) {
-  return Boolean(root) && root.length > 1 && (p.startsWith(`${root}/`) || p.startsWith(`${root}\\`));
+  if (!root || !p) return false;
+  const normRoot = root.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!normRoot || normRoot.length <= 1 || /^[A-Za-z]:$/.test(normRoot)) return false;
+  const normP = p.replaceAll("\\", "/");
+  if (WIN_DRIVE_ROOT_RE.test(normRoot)) {
+    return normP.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`);
+  }
+  return normP.startsWith(`${normRoot}/`);
 }
 var MOUNT_ROOT_RE = /^\/(?:Volumes|mnt|media|net|Network|run\/media)\//;
 function localFile(p) {
@@ -3167,14 +3177,20 @@ function localFile(p) {
     return false;
   }
 }
+function foldLocalFile(file, name) {
+  if (/^[A-Za-z]:\//.test(file) && os3.homedir().startsWith("/") && !LOCAL_ROOT_RE.test(file)) {
+    const posix = file.slice(2);
+    return !posix.startsWith("//") && localFile(posix) ? file.slice(0, 2) + name : file;
+  }
+  return localFile(file) ? name : file;
+}
 function withoutLocalPaths(text) {
   const keepName = (whole, name) => {
     const tail = PATH_TAIL_RE.exec(name)?.[0] || "";
     const file = whole.slice(0, whole.length - tail.length);
-    if (!localFile(file)) return whole;
-    return `${name.slice(0, name.length - tail.length)}${tail}`;
+    return foldLocalFile(file, name.slice(0, name.length - tail.length)) + tail;
   };
-  return text.replace(QUOTED_PATH_RE, (whole, p, name) => localFile(p) ? `"${name}"` : whole).replace(POSIX_PATH_RE, keepName).replace(WINDOWS_PATH_RE, keepName);
+  return text.replace(QUOTED_PATH_RE, (_whole, p, name) => `"${foldLocalFile(p, name)}"`).replace(WINDOWS_PATH_RE, keepName).replace(POSIX_PATH_RE, keepName);
 }
 var LEADING_COMMAND_RE = /^\s*\/[^\s]+(?:\s+|$)/u;
 var FENCED_CODE_RE = /```[\s\S]*?(?:```|$)/g;
@@ -3579,6 +3595,7 @@ async function runStoreBatches({
   let requestId;
   let status;
   let count = 0;
+  const pendingFlushes = /* @__PURE__ */ new Map();
   for (const [index, batch] of ready.entries()) {
     const payload = perTurn ? { ...batch, channel: "hook", turns: Number.isInteger(batch.turns) ? batch.turns : index === ready.length - 1 ? 1 : 0 } : batch;
     const saved = await writeOrDropMarker(
@@ -3590,7 +3607,14 @@ async function runStoreBatches({
     status = saved?.status || status;
     count += batch.messages.length;
     if (batch.checkpoint && checkpointStore) {
-      await checkpointStore.commit(batch.checkpoint.stateId, batch.checkpoint.uploadedCount, batch.checkpoint);
+      const checkpoint = batch.checkpoint;
+      const pending = batch.flushAtBoundary && config.flushMode !== "legacy";
+      await checkpointStore.commit(
+        checkpoint.stateId,
+        checkpoint.uploadedCount,
+        pending ? { ...checkpoint, pendingFlush: true } : checkpoint
+      );
+      if (pending) pendingFlushes.set(batch.conversationId, checkpoint);
     }
   }
   let committed = { count: turn.count };
@@ -3607,6 +3631,8 @@ async function runStoreBatches({
   if (flushed) {
     for (const conversationId of new Set(ready.map((batch) => batch.conversationId))) {
       const flushRes = await runtime.flush(conversationId);
+      const checkpoint = pendingFlushes.get(conversationId);
+      if (checkpoint) await checkpointStore.commit(checkpoint.stateId, checkpoint.uploadedCount, checkpoint);
       requestId = flushRes?.requestId || requestId;
     }
   }
@@ -3689,7 +3715,7 @@ async function runBoundaryFlush({
       const seenFromStart = sessionState ? (await sessionState.read(input.sessionId))?.seenFromStart === true : false;
       const batches = await adapter.readSessionBatches(input, { checkpointStore, stateDir, resumeFromStart: seenFromStart });
       if (!Array.isArray(batches)) return;
-      const ready = batches.filter((batch) => batch && typeof batch.conversationId === "string" && batch.conversationId && Array.isArray(batch.messages) && batch.messages.length);
+      const ready = batches.filter((batch) => batch && typeof batch.conversationId === "string" && batch.conversationId && Array.isArray(batch.messages) && (batch.messages.length || batch.flushOnly === true));
       if (!ready.length) {
         result = { block: "", count: 0, skipped: true };
         return;
@@ -3697,7 +3723,7 @@ async function runBoundaryFlush({
       let count = 0;
       let requestId;
       for (const batch of ready) {
-        const saved = await runtime.flushSession(batch);
+        const saved = !batch.messages.length ? await runtime.onSessionEnd(batch.conversationId) : await runtime.flushSession(batch);
         requestId = saved?.requestId || requestId;
         count += batch.messages.length;
         if (batch.checkpoint && checkpointStore) {
@@ -4061,7 +4087,7 @@ async function migrationPrefixLines(filename, sessionID = "") {
   try {
     const sidecar = `${filename}.everme-migration.json`;
     const info = await lstat(sidecar);
-    if (!info.isFile() || (info.mode & 511) !== 384 || info.size > 4096) {
+    if (!info.isFile() || process.platform !== "win32" && (info.mode & 511) !== 384 || info.size > 4096) {
       throw new Error("invalid receipt metadata");
     }
     const receipt = JSON.parse(await readFile5(sidecar, "utf8"));
@@ -5240,7 +5266,7 @@ function stringValue(value) {
 }
 
 // src/adapter.js
-var PKG_VERSION = true ? "0.7.19" : createRequire(import.meta.url)("../package.json").version;
+var PKG_VERSION = true ? "0.7.21" : createRequire(import.meta.url)("../package.json").version;
 var CONTEXT_EVENTS = /* @__PURE__ */ new Set(["SessionStart", "UserPromptSubmit"]);
 var codexAdapter = {
   platform: "codex",
