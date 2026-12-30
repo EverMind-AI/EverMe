@@ -2703,6 +2703,7 @@ function convertAssistant(msg, timestamp) {
       toolCalls2.push({
         id: tc.id,
         type: tc.type || AGENT_MEMORY_TOOL_CALL_TYPES.FUNCTION,
+        ...tc.sourceType === "custom_tool_call" || tc.sourceType === "function_call" ? { sourceType: tc.sourceType } : {},
         name: tc.name ?? tc.function?.name ?? "unknown",
         arguments: typeof args === "string" ? args : JSON.stringify(args)
       });
@@ -4624,6 +4625,7 @@ function mapPayload(payload, timestampValue, fallbackTimestamp, lineNumber, stat
       toolCalls: [{
         id: callId,
         type: "function",
+        sourceType: payload.type,
         name: payload.name || "unknown",
         arguments: redactText(custom ? customToolArguments(payload.input) : argumentText(payload.arguments)),
         // Source-local provenance for the shared write layer's EverMe filter;
@@ -4977,7 +4979,7 @@ function argumentText(value) {
   }
 }
 function customToolArguments(value) {
-  if (value == null || value === "") return "{}";
+  if (value == null) return "{}";
   try {
     return JSON.stringify({ input: value });
   } catch {
@@ -5266,7 +5268,7 @@ function stringValue(value) {
 }
 
 // src/adapter.js
-var PKG_VERSION = true ? "0.7.21" : createRequire(import.meta.url)("../package.json").version;
+var PKG_VERSION = true ? "0.7.22" : createRequire(import.meta.url)("../package.json").version;
 var CONTEXT_EVENTS = /* @__PURE__ */ new Set(["SessionStart", "UserPromptSubmit"]);
 var codexAdapter = {
   platform: "codex",
